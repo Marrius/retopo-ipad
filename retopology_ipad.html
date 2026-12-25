@@ -55,12 +55,14 @@
     }
     #faceBtn { display: none; background: #388e3c; color: white; }
     #deleteBtn { display: none; background: #b71c1c; color: white; }
-    #multiSelectBtn.active, #autoWeldBtn.active {
+    #multiSelectBtn.active, #autoWeldBtn.active, #extrudeEdgeBtn.active {
       background: #1976d2;
       color: white;
     }
+    #undoBtn { background: #424242; color: white; }
     #clearBtn, #clearAllBtn { background: #e6e6e6; color: #171717; }
     #exportBtn { background: #1565c0; color: white; font-weight: 600; }
+    #copyBtn { background: #2c3e50; color: white; }
     #info {
       position: absolute;
       top: 14px;
@@ -88,8 +90,6 @@
       #info { top: 8px; right: 8px; max-width: calc(100vw - 188px); font-size: 12px; }
       #ui .hint { font-size: 10px; }
     }
-
-
   </style>
 
   <script type="importmap">
@@ -105,8 +105,10 @@
 
 <div id="ui">
   <input type="file" id="fileInput" accept=".obj">
+  <button id="extrudeEdgeBtn" class="active">Тянуть ребро: вкл</button>
   <button id="multiSelectBtn">Мультивыбор: выкл</button>
   <button id="autoWeldBtn" class="active">Автосварка: вкл</button>
+  <button id="undoBtn">Отменить (Undo)</button>
   <button id="clearBtn">Очистить модель</button>
   <button id="clearAllBtn">Очистить всё</button>
   <button id="exportBtn">Экспорт топологии OBJ</button>
@@ -114,12 +116,11 @@
   <button id="faceBtn">Создать грань</button>
   <button id="deleteBtn">Удалить выбранные</button>
   <div class="hint">
-    iPad: стилус — точки/тянуть, пальцы — камера<br>
-    ПК: ЛКМ — точки/тянуть, ПКМ/СКМ или Alt+ЛКМ — камера<br>
-    Shift + клик (или «Мультивыбор») — выделить несколько точек | Delete / Backspace — удалить
+    iPad: стилус — точки/тянуть ребро, пальцы — камера<br>
+    ПК: ЛКМ — точки/тянуть ребро, ПКМ/СКМ или Alt+ЛКМ — камера<br>
+    Shift + клик — мультивыбор | Ctrl/Cmd+Z — Undo
   </div>
 </div>
-
 
 <span id="info">Точек: 0 | Рёбер: 0 | Граней: 0</span>
 
@@ -168,18 +169,106 @@
   const pointsGroup = new THREE.Group();
   const edgesGroup = new THREE.Group();
   const facesGroup = new THREE.Group();
+  const previewGroup = new THREE.Group();
   scene.add(pointsGroup);
   scene.add(edgesGroup);
   scene.add(facesGroup);
+  scene.add(previewGroup);
 
   let selectedPoints = [];
   let nextPointId = 0;
   let multiSelectMode = false;
   let autoWeldEnabled = true;
+  let extrudeEdgeEnabled = true;
 
-  // Радиус сварки в CSS-пикселях экрана, не зависит от масштаба камеры.
-  const WELD_SCREEN_RADIUS = 18;
-  let weldTargetPoint = null;
+  const WELD_SCREEN_RADIUS = 20;
+  const EDGE_HIT_SCREEN_RADIUS = 16;
+  let weldTargets = [];
+
+  // ===== Undo стек =====
+  const undoStack = [];
+  const MAX_UNDO = 40;
+
+  function pushUndoSnapshot() {
+    const pointIndex = new Map();
+    const snapPoints = points.map((p, idx) => {
+      pointIndex.set(p, idx);
+      return { id: p.id, x: p.position.x, y: p.position.y, z: p.position.z };
+    });
+    const snapEdges = edges
+      .map(e => [pointIndex.get(e.a), pointIndex.get(e.b)])
+      .filter(([a, b]) => a !== undefined && b !== undefined && a !== b);
+    const snapFaces = faces
+      .map(f => f.points.map(p => pointIndex.get(p)))
+      .filter(ids => ids.every(id => id !== undefined));
+
+    undoStack.push({ points: snapPoints, edges: snapEdges, faces: snapFaces });
+    if (undoStack.length > MAX_UNDO) undoStack.shift();
+  }
+
+  function clearTopologyObjects() {
+    [pointsGroup, edgesGroup, facesGroup].forEach(group => {
+      while (group.children.length) {
+        const child = group.children[0];
+        group.remove(child);
+        child.geometry?.dispose();
+        if (Array.isArray(child.material)) {
+          child.material.forEach(m => m.dispose());
+        } else {
+          child.material?.dispose();
+        }
+      }
+    });
+    points.length = 0;
+    edges.length = 0;
+    faces.length = 0;
+    selectedPoints = [];
+    nextPointId = 0;
+  }
+
+  function undoLastAction() {
+    const snap = undoStack.pop();
+    if (!snap) return;
+
+    clearTopologyObjects();
+    clearExtrudePreview();
+    setWeldHighlights([]);
+
+    let maxId = -1;
+    const restoredPoints = snap.points.map(sp => {
+      const pos = new THREE.Vector3(sp.x, sp.y, sp.z);
+      const pt = createPointObject(pos, sp.id);
+      if (sp.id > maxId) maxId = sp.id;
+      return pt;
+    });
+    nextPointId = maxId + 1;
+
+    for (const [ia, ib] of snap.edges) {
+      if (restoredPoints[ia] && restoredPoints[ib]) {
+        createEdgeIfNeeded(restoredPoints[ia], restoredPoints[ib]);
+      }
+    }
+
+    for (const ids of snap.faces) {
+      const pts = ids.map(i => restoredPoints[i]).filter(Boolean);
+      if (pts.length === 3 || pts.length === 4) {
+        createFaceObject(pts);
+      }
+    }
+
+    updateActionButtons();
+    updateInfo();
+  }
+
+  // ===== UI кнопки =====
+  const extrudeEdgeBtn = document.getElementById('extrudeEdgeBtn');
+  extrudeEdgeBtn.addEventListener('click', () => {
+    extrudeEdgeEnabled = !extrudeEdgeEnabled;
+    extrudeEdgeBtn.textContent = extrudeEdgeEnabled
+      ? 'Тянуть ребро: вкл'
+      : 'Тянуть ребро: выкл';
+    extrudeEdgeBtn.classList.toggle('active', extrudeEdgeEnabled);
+  });
 
   const multiSelectBtn = document.getElementById('multiSelectBtn');
   multiSelectBtn.addEventListener('click', () => {
@@ -197,12 +286,15 @@
       ? 'Автосварка: вкл'
       : 'Автосварка: выкл';
     autoWeldBtn.classList.toggle('active', autoWeldEnabled);
-    if (!autoWeldEnabled) setWeldHighlight(null);
+    if (!autoWeldEnabled) setWeldHighlights([]);
   });
+
+  document.getElementById('undoBtn').addEventListener('click', undoLastAction);
 
   const raycaster = new THREE.Raycaster();
   const mouse = new THREE.Vector2();
 
+  // Состояние перетаскивания точки
   let dragPoint = null;
   let dragPointerId = null;
   let dragPointerType = null;
@@ -210,7 +302,12 @@
   const dragOffset = new THREE.Vector3();
   const pointerDownPosition = new THREE.Vector2();
   let dragStarted = false;
-  const dragThreshold = 4;
+  const dragThreshold = 5;
+
+  // Состояние вытягивания ребра
+  let extrudeState = null;
+  let previewMesh = null;
+  let previewOutline = null;
 
   function setMouseFromEvent(event) {
     const rect = renderer.domElement.getBoundingClientRect();
@@ -219,8 +316,49 @@
     raycaster.setFromCamera(mouse, camera);
   }
 
-  function rebuildFaceGeometry(face) {
-    const p = face.points.map(item => item.position);
+  function createPointObject(position, id = nextPointId++) {
+    const sphere = new THREE.Mesh(
+      new THREE.SphereGeometry(0.015, 12, 12),
+      new THREE.MeshBasicMaterial({ color: 0xff4444 })
+    );
+    sphere.position.copy(position);
+    pointsGroup.add(sphere);
+
+    const pt = { id, position: position.clone(), mesh: sphere };
+    points.push(pt);
+    return pt;
+  }
+
+  // Авто-ориентация порядка вершин по камере / хайполи-нормали
+  function orientPointsForView(pts, referenceNormal = null) {
+    if (pts.length < 3) return pts;
+    const p0 = pts[0].position;
+    const p1 = pts[1].position;
+    const p2 = pts[2].position;
+
+    const e1 = new THREE.Vector3().subVectors(p1, p0);
+    const e2 = new THREE.Vector3().subVectors(p2, p0);
+    const normal = new THREE.Vector3().crossVectors(e1, e2);
+    if (normal.lengthSq() < 1e-10) return pts;
+    normal.normalize();
+
+    const center = new THREE.Vector3();
+    for (const p of pts) center.add(p.position);
+    center.divideScalar(pts.length);
+
+    const toCam = new THREE.Vector3().subVectors(camera.position, center).normalize();
+    let score = normal.dot(toCam);
+
+    if (referenceNormal && referenceNormal.lengthSq() > 0.01) {
+      const ref = referenceNormal.clone().normalize();
+      score = score * 0.5 + normal.dot(ref) * 0.5;
+    }
+
+    return score < 0 ? [...pts].reverse() : pts;
+  }
+
+  function buildFaceGeometry(pts) {
+    const p = pts.map(item => item.position);
     const vertices = [];
 
     if (p.length === 3) {
@@ -240,12 +378,33 @@
       );
     }
 
-    face.mesh.geometry.setAttribute(
-      'position',
-      new THREE.Float32BufferAttribute(vertices, 3)
-    );
-    face.mesh.geometry.computeVertexNormals();
-    face.mesh.geometry.computeBoundingSphere();
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+    geometry.computeVertexNormals();
+    geometry.computeBoundingSphere();
+    return geometry;
+  }
+
+  function createFaceObject(pts) {
+    const geometry = buildFaceGeometry(pts);
+    const material = new THREE.MeshStandardMaterial({
+      color: 0x00cc88,
+      transparent: true,
+      opacity: 0.55,
+      side: THREE.DoubleSide
+    });
+    const mesh = new THREE.Mesh(geometry, material);
+    facesGroup.add(mesh);
+
+    const face = { points: [...pts], mesh };
+    faces.push(face);
+    return face;
+  }
+
+  function rebuildFaceGeometry(face) {
+    const nextGeo = buildFaceGeometry(face.points);
+    face.mesh.geometry.dispose();
+    face.mesh.geometry = nextGeo;
   }
 
   function updateConnectedGeometry(point) {
@@ -261,11 +420,9 @@
     }
   }
 
-  // Переводим мировую позицию точки в CSS-пиксели относительно canvas.
-  function getPointScreenPosition(point) {
+  function worldToScreen(vec3) {
     camera.updateMatrixWorld(true);
-    const projected = point.position.clone().project(camera);
-
+    const projected = vec3.clone().project(camera);
     if (projected.z < -1 || projected.z > 1) return null;
 
     const rect = renderer.domElement.getBoundingClientRect();
@@ -275,51 +432,75 @@
     };
   }
 
-  // Поиск ближайшей точки выполняется в экранном пространстве.
-  function findWeldTarget(movingPoint) {
-    const movingScreen = getPointScreenPosition(movingPoint);
-    if (!movingScreen) return null;
+  function distToSegment2D(px, py, ax, ay, bx, by) {
+    const vx = bx - ax;
+    const vy = by - ay;
+    const lenSq = vx * vx + vy * vy;
+    if (lenSq < 1e-6) return Math.hypot(px - ax, py - ay);
+    let t = ((px - ax) * vx + (py - ay) * vy) / lenSq;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
+  }
+
+  function findClosestEdgeAtScreen(clientX, clientY) {
+    const rect = renderer.domElement.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+
+    let bestEdge = null;
+    let bestDist = Infinity;
+
+    for (const edge of edges) {
+      const a = worldToScreen(edge.a.position);
+      const b = worldToScreen(edge.b.position);
+      if (!a || !b) continue;
+
+      const d = distToSegment2D(sx, sy, a.x, a.y, b.x, b.y);
+      if (d <= EDGE_HIT_SCREEN_RADIUS && d < bestDist) {
+        bestDist = d;
+        bestEdge = edge;
+      }
+    }
+    return bestEdge;
+  }
+
+  function findWeldTargetForPos(worldPos, excludePoints = []) {
+    const screenPos = worldToScreen(worldPos);
+    if (!screenPos) return null;
 
     let best = null;
     let bestDistance = Infinity;
 
     for (const point of points) {
-      if (point === movingPoint) continue;
+      if (excludePoints.includes(point)) continue;
+      const s = worldToScreen(point.position);
+      if (!s) continue;
 
-      const screen = getPointScreenPosition(point);
-      if (!screen) continue;
-
-      const distance = Math.hypot(
-        movingScreen.x - screen.x,
-        movingScreen.y - screen.y
-      );
-
-      if (distance <= WELD_SCREEN_RADIUS && distance < bestDistance) {
+      const d = Math.hypot(screenPos.x - s.x, screenPos.y - s.y);
+      if (d <= WELD_SCREEN_RADIUS && d < bestDistance) {
         best = point;
-        bestDistance = distance;
+        bestDistance = d;
       }
     }
-
     return best;
   }
 
-  function setWeldHighlight(target) {
-    if (weldTargetPoint && weldTargetPoint !== target) {
-      const wasSelected = selectedPoints.includes(weldTargetPoint);
-      weldTargetPoint.mesh.material.color.set(wasSelected ? 0xffff00 : 0xff4444);
+  function setWeldHighlights(targets) {
+    for (const old of weldTargets) {
+      if (!targets.includes(old)) {
+        const wasSelected = selectedPoints.includes(old);
+        old.mesh.material.color.set(wasSelected ? 0xffff00 : 0xff4444);
+      }
     }
-
-    weldTargetPoint = target;
-
-    if (weldTargetPoint) {
-      weldTargetPoint.mesh.material.color.set(0x00e5ff);
+    weldTargets = targets;
+    for (const t of weldTargets) {
+      t.mesh.material.color.set(0x00e5ff);
     }
   }
 
   function weldPoints(source, target) {
     if (!source || !target || source === target) return;
 
-    // 1. Переносим ссылки в гранях; удаляем вырожденные грани.
     for (let i = faces.length - 1; i >= 0; i--) {
       const face = faces[i];
       if (!face.points.includes(source)) continue;
@@ -336,7 +517,6 @@
       }
     }
 
-    // 2. Переносим рёбра; удаляем петли и дубли.
     const seenEdges = new Set();
     for (let i = edges.length - 1; i >= 0; i--) {
       const edge = edges[i];
@@ -351,10 +531,7 @@
         continue;
       }
 
-      const key = a.id < b.id
-        ? `${a.id}_${b.id}`
-        : `${b.id}_${a.id}`;
-
+      const key = a.id < b.id ? `${a.id}_${b.id}` : `${b.id}_${a.id}`;
       if (seenEdges.has(key)) {
         edgesGroup.remove(edge.line);
         edge.line.geometry.dispose();
@@ -370,7 +547,6 @@
       edge.line.geometry.computeBoundingSphere();
     }
 
-    // 3. Удаляем исходную точку и оставляем целевую выделенной.
     selectedPoints = selectedPoints
       .map(point => point === source ? target : point)
       .filter((point, index, array) => array.indexOf(point) === index);
@@ -389,13 +565,74 @@
     updateInfo();
   }
 
+  function clearExtrudePreview() {
+    if (previewMesh) {
+      previewGroup.remove(previewMesh);
+      previewMesh.geometry.dispose();
+      previewMesh.material.dispose();
+      previewMesh = null;
+    }
+    if (previewOutline) {
+      previewGroup.remove(previewOutline);
+      previewOutline.geometry.dispose();
+      previewOutline.material.dispose();
+      previewOutline = null;
+    }
+  }
+
+  function updateExtrudePreview(aPos, bPos, pBPos, pAPos) {
+    clearExtrudePreview();
+    const verts = [
+      aPos.x, aPos.y, aPos.z,
+      bPos.x, bPos.y, bPos.z,
+      pBPos.x, pBPos.y, pBPos.z,
+      aPos.x, aPos.y, aPos.z,
+      pBPos.x, pBPos.y, pBPos.z,
+      pAPos.x, pAPos.y, pAPos.z
+    ];
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    geo.computeVertexNormals();
+
+    previewMesh = new THREE.Mesh(
+      geo,
+      new THREE.MeshBasicMaterial({
+        color: 0x00e5ff,
+        transparent: true,
+        opacity: 0.35,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      })
+    );
+    previewGroup.add(previewMesh);
+
+    const loopPts = [aPos, bPos, pBPos, pAPos, aPos];
+    previewOutline = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(loopPts),
+      new THREE.LineBasicMaterial({ color: 0x00e5ff })
+    );
+    previewGroup.add(previewOutline);
+  }
+
+  function snapWorldToHighPoly(worldPos) {
+    if (highPolyMeshes.length === 0) return { pos: worldPos, normal: null };
+    const camDir = new THREE.Vector3().subVectors(worldPos, camera.position).normalize();
+    const ray = new THREE.Raycaster(camera.position, camDir);
+    const hits = ray.intersectObjects(highPolyMeshes, true);
+    if (hits.length > 0) {
+      const hit = hits[0];
+      const n = hit.face ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld) : null;
+      return { pos: hit.point.clone(), normal: n };
+    }
+    return { pos: worldPos, normal: null };
+  }
+
   // ===== Загрузка модели =====
   document.getElementById('fileInput').addEventListener('change', event => {
     const file = event.target.files[0];
     if (!file) return;
 
     const reader = new FileReader();
-
     reader.onload = e => {
       if (currentModel) {
         scene.remove(currentModel);
@@ -403,7 +640,7 @@
           if (child.isMesh) {
             child.geometry.dispose();
             if (Array.isArray(child.material)) {
-              child.material.forEach(material => material.dispose());
+              child.material.forEach(m => m.dispose());
             } else {
               child.material.dispose();
             }
@@ -448,18 +685,19 @@
     if (event.pointerType === 'mouse') {
       return event.button === 0 && !event.altKey;
     }
-    return false; // touch — только камера
+    return false;
   }
 
-  // ===== Выбор, перетаскивание и постановка точек =====
+  // ===== Pointer обработчики =====
   renderer.domElement.addEventListener('pointerdown', event => {
     if (event.pointerType === 'touch') {
-      // Палец оставляем OrbitControls для управления камерой.
       dragPoint = null;
+      extrudeState = null;
       dragPointerId = null;
       dragPointerType = null;
       dragStarted = false;
-      setWeldHighlight(null);
+      clearExtrudePreview();
+      setWeldHighlights([]);
       controls.enabled = true;
       return;
     }
@@ -480,6 +718,7 @@
     const isMultiSelect = event.shiftKey || multiSelectMode;
     const pointHits = raycaster.intersectObjects(points.map(point => point.mesh));
 
+    // 1. Клик по существующей точке
     if (pointHits.length > 0) {
       const clickedPoint = points.find(point => point.mesh === pointHits[0].object);
 
@@ -496,11 +735,11 @@
           selectedPoints.splice(index, 1);
           clickedPoint.mesh.material.color.set(0xff4444);
         }
-
         updateActionButtons();
         return;
       }
 
+      pushUndoSnapshot();
       clearSelection();
       selectedPoints = [clickedPoint];
       clickedPoint.mesh.material.color.set(0xffff00);
@@ -511,10 +750,7 @@
 
       const cameraDirection = new THREE.Vector3();
       camera.getWorldDirection(cameraDirection);
-      dragPlane.setFromNormalAndCoplanarPoint(
-        cameraDirection,
-        clickedPoint.position
-      );
+      dragPlane.setFromNormalAndCoplanarPoint(cameraDirection, clickedPoint.position);
 
       const hit = new THREE.Vector3();
       if (raycaster.ray.intersectPlane(dragPlane, hit)) {
@@ -524,47 +760,61 @@
       }
 
       updateActionButtons();
-
-      try {
-        renderer.domElement.setPointerCapture(event.pointerId);
-      } catch (error) {
-        // Некоторые встроенные просмотрщики не поддерживают pointer capture.
-      }
+      try { renderer.domElement.setPointerCapture(event.pointerId); } catch (_) {}
       return;
     }
 
+    // 2. Захват ребра для вытягивания квада
+    if (!isMultiSelect && extrudeEdgeEnabled) {
+      const hitEdge = findClosestEdgeAtScreen(event.clientX, event.clientY);
+      if (hitEdge) {
+        const midpoint = new THREE.Vector3()
+          .addVectors(hitEdge.a.position, hitEdge.b.position)
+          .multiplyScalar(0.5);
+
+        const cameraDirection = new THREE.Vector3();
+        camera.getWorldDirection(cameraDirection);
+        dragPlane.setFromNormalAndCoplanarPoint(cameraDirection, midpoint);
+
+        const startHit = new THREE.Vector3();
+        raycaster.ray.intersectPlane(dragPlane, startHit);
+
+        extrudeState = {
+          edge: hitEdge,
+          a: hitEdge.a,
+          b: hitEdge.b,
+          startHit,
+          delta: new THREE.Vector3(),
+          snapA: null,
+          snapB: null,
+          refNormal: null
+        };
+        dragPointerId = event.pointerId;
+        dragPointerType = event.pointerType;
+        try { renderer.domElement.setPointerCapture(event.pointerId); } catch (_) {}
+        return;
+      }
+    }
+
+    // 3. Постановка новой точки на хайполи-модели
     dragPoint = null;
+    extrudeState = null;
     dragPointerId = null;
     dragPointerType = null;
 
     if (!isMultiSelect) {
       clearSelection();
-
       const modelHits = raycaster.intersectObjects(highPolyMeshes, true);
       if (modelHits.length > 0) {
-        const position = modelHits[0].point.clone();
-
-        const sphere = new THREE.Mesh(
-          new THREE.SphereGeometry(0.015, 12, 12),
-          new THREE.MeshBasicMaterial({ color: 0xff4444 })
-        );
-
-        sphere.position.copy(position);
-        pointsGroup.add(sphere);
-
-        points.push({
-          id: nextPointId++,
-          position,
-          mesh: sphere
-        });
-
+        pushUndoSnapshot();
+        createPointObject(modelHits[0].point.clone());
         updateInfo();
       }
     }
   }, { capture: true });
 
   renderer.domElement.addEventListener('pointermove', event => {
-    if (!dragPoint || event.pointerId !== dragPointerId) return;
+    if (event.pointerId !== dragPointerId) return;
     if (dragPointerType === 'mouse' && !(event.buttons & 1)) return;
 
     const dx = event.clientX - pointerDownPosition.x;
@@ -576,88 +826,166 @@
     }
 
     setMouseFromEvent(event);
-
     const hit = new THREE.Vector3();
     if (!raycaster.ray.intersectPlane(dragPlane, hit)) return;
 
+    // Режим вытягивания ребра
+    if (extrudeState) {
+      extrudeState.delta.subVectors(hit, extrudeState.startHit);
+
+      let pAPos = extrudeState.a.position.clone().add(extrudeState.delta);
+      let pBPos = extrudeState.b.position.clone().add(extrudeState.delta);
+
+      const snappedA = snapWorldToHighPoly(pAPos);
+      const snappedB = snapWorldToHighPoly(pBPos);
+      pAPos = snappedA.pos;
+      pBPos = snappedB.pos;
+      extrudeState.refNormal = snappedA.normal || snappedB.normal;
+
+      const targets = [];
+      extrudeState.snapA = null;
+      extrudeState.snapB = null;
+
+      if (autoWeldEnabled) {
+        const candA = findWeldTargetForPos(pAPos, [extrudeState.a, extrudeState.b]);
+        if (candA) {
+          extrudeState.snapA = candA;
+          pAPos.copy(candA.position);
+          targets.push(candA);
+        }
+        const candB = findWeldTargetForPos(pBPos, [extrudeState.a, extrudeState.b, candA].filter(Boolean));
+        if (candB) {
+          extrudeState.snapB = candB;
+          pBPos.copy(candB.position);
+          targets.push(candB);
+        }
+      }
+
+      setWeldHighlights(targets);
+      updateExtrudePreview(extrudeState.a.position, extrudeState.b.position, pBPos, pAPos);
+      return;
+    }
+
+    // Режим перетаскивания точки
+    if (!dragPoint) return;
     const newPosition = hit.add(dragOffset);
     dragPoint.position.copy(newPosition);
     dragPoint.mesh.position.copy(newPosition);
     updateConnectedGeometry(dragPoint);
 
     if (autoWeldEnabled) {
-      const candidate = findWeldTarget(dragPoint);
-      setWeldHighlight(candidate);
+      const candidate = findWeldTargetForPos(dragPoint.position, [dragPoint]);
+      setWeldHighlights(candidate ? [candidate] : []);
 
-      // При попадании в экранный радиус временно притягиваем точку к цели.
       if (candidate) {
         dragPoint.position.copy(candidate.position);
         dragPoint.mesh.position.copy(candidate.position);
         updateConnectedGeometry(dragPoint);
       }
     } else {
-      setWeldHighlight(null);
+      setWeldHighlights([]);
     }
   });
 
-  // Завершаем перетаскивание. Сварка выполняется только при pointerup,
-  // а pointercancel/lostpointercapture отменяют незавершённый жест.
-  function finishPointDrag(event) {
-    if (!dragPoint) return;
+  function finishPointerGesture(event) {
     if (event && dragPointerId !== null && event.pointerId !== dragPointerId) return;
 
+    const capturedPointerId = dragPointerId;
+    const isCommit = event?.type === 'pointerup' && dragStarted;
+
+    // Фиксация вытягивания ребра
+    if (extrudeState) {
+      const state = extrudeState;
+      extrudeState = null;
+      dragPointerId = null;
+      dragPointerType = null;
+      dragStarted = false;
+      controls.enabled = true;
+      clearExtrudePreview();
+      setWeldHighlights([]);
+
+      if (capturedPointerId !== null && renderer.domElement.hasPointerCapture?.(capturedPointerId)) {
+        try { renderer.domElement.releasePointerCapture(capturedPointerId); } catch (_) {}
+      }
+
+      if (isCommit) {
+        pushUndoSnapshot();
+
+        let pAPos = state.a.position.clone().add(state.delta);
+        let pBPos = state.b.position.clone().add(state.delta);
+        const snappedA = snapWorldToHighPoly(pAPos);
+        const snappedB = snapWorldToHighPoly(pBPos);
+        pAPos = snappedA.pos;
+        pBPos = snappedB.pos;
+
+        const ptA = state.snapA || createPointObject(pAPos);
+        const ptB = state.snapB || createPointObject(pBPos);
+
+        if (ptA !== state.a && ptB !== state.b && ptA !== ptB) {
+          const quadPts = orientPointsForView(
+            [state.a, state.b, ptB, ptA],
+            state.refNormal
+          );
+          createFaceObject(quadPts);
+
+          for (let i = 0; i < quadPts.length; i++) {
+            createEdgeIfNeeded(quadPts[i], quadPts[(i + 1) % quadPts.length]);
+          }
+
+          clearSelection();
+          selectedPoints = [ptA, ptB];
+          ptA.mesh.material.color.set(0xffff00);
+          ptB.mesh.material.color.set(0xffff00);
+          updateActionButtons();
+          updateInfo();
+        }
+      }
+      return;
+    }
+
+    // Фиксация перетаскивания точки
+    if (!dragPoint) return;
+
     const sourcePoint = dragPoint;
-    const targetPoint = weldTargetPoint;
+    const targetPoint = weldTargets[0] || null;
     const shouldWeld =
-      event?.type === 'pointerup' &&
+      isCommit &&
       autoWeldEnabled &&
-      dragStarted &&
       sourcePoint &&
       targetPoint &&
       sourcePoint !== targetPoint;
 
-    const capturedPointerId = dragPointerId;
-
-    // Сначала сбрасываем состояние, чтобы lostpointercapture не запустил
-    // повторное завершение и не очистил цель сварки раньше времени.
     dragPoint = null;
     dragPointerId = null;
     dragPointerType = null;
     dragStarted = false;
     controls.enabled = true;
+    setWeldHighlights([]);
 
-    setWeldHighlight(null);
-
-    if (
-      capturedPointerId !== null &&
-      renderer.domElement.hasPointerCapture?.(capturedPointerId)
-    ) {
-      try {
-        renderer.domElement.releasePointerCapture(capturedPointerId);
-      } catch (error) {}
+    if (capturedPointerId !== null && renderer.domElement.hasPointerCapture?.(capturedPointerId)) {
+      try { renderer.domElement.releasePointerCapture(capturedPointerId); } catch (_) {}
     }
 
     if (shouldWeld) {
       weldPoints(sourcePoint, targetPoint);
-    } else if (sourcePoint) {
+    } else {
       updateInfo();
     }
   }
 
-  renderer.domElement.addEventListener('pointerup', finishPointDrag);
-  renderer.domElement.addEventListener('pointercancel', finishPointDrag);
-  renderer.domElement.addEventListener('lostpointercapture', finishPointDrag);
+  renderer.domElement.addEventListener('pointerup', finishPointerGesture);
+  renderer.domElement.addEventListener('pointercancel', finishPointerGesture);
+  renderer.domElement.addEventListener('lostpointercapture', finishPointerGesture);
   renderer.domElement.addEventListener('contextmenu', event => event.preventDefault());
 
   // ===== Удаление точек =====
   function deleteSelectedPoints() {
     if (selectedPoints.length === 0) return;
+    pushUndoSnapshot();
 
     for (let i = faces.length - 1; i >= 0; i--) {
       const face = faces[i];
-      const usesSelected = face.points.some(point => selectedPoints.includes(point));
-
-      if (usesSelected) {
+      if (face.points.some(point => selectedPoints.includes(point))) {
         facesGroup.remove(face.mesh);
         face.mesh.geometry.dispose();
         face.mesh.material.dispose();
@@ -667,7 +995,6 @@
 
     for (let i = edges.length - 1; i >= 0; i--) {
       const edge = edges[i];
-
       if (selectedPoints.includes(edge.a) || selectedPoints.includes(edge.b)) {
         edgesGroup.remove(edge.line);
         edge.line.geometry.dispose();
@@ -680,7 +1007,6 @@
       pointsGroup.remove(point.mesh);
       point.mesh.geometry.dispose();
       point.mesh.material.dispose();
-
       const index = points.indexOf(point);
       if (index !== -1) points.splice(index, 1);
     });
@@ -693,6 +1019,11 @@
   document.getElementById('deleteBtn').addEventListener('click', deleteSelectedPoints);
 
   window.addEventListener('keydown', event => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
+      event.preventDefault();
+      undoLastAction();
+      return;
+    }
     if (event.key === 'Delete' || event.key === 'Backspace') {
       deleteSelectedPoints();
     }
@@ -720,53 +1051,13 @@
   // ===== Создание грани =====
   document.getElementById('faceBtn').addEventListener('click', () => {
     if (selectedPoints.length !== 3 && selectedPoints.length !== 4) return;
+    pushUndoSnapshot();
 
-    const positions = selectedPoints.map(point => point.position);
-    const geometry = new THREE.BufferGeometry();
-    const vertices = [];
+    const oriented = orientPointsForView(selectedPoints);
+    createFaceObject(oriented);
 
-    if (selectedPoints.length === 3) {
-      vertices.push(
-        positions[0].x, positions[0].y, positions[0].z,
-        positions[1].x, positions[1].y, positions[1].z,
-        positions[2].x, positions[2].y, positions[2].z
-      );
-    } else {
-      vertices.push(
-        positions[0].x, positions[0].y, positions[0].z,
-        positions[1].x, positions[1].y, positions[1].z,
-        positions[2].x, positions[2].y, positions[2].z,
-        positions[0].x, positions[0].y, positions[0].z,
-        positions[2].x, positions[2].y, positions[2].z,
-        positions[3].x, positions[3].y, positions[3].z
-      );
-    }
-
-    geometry.setAttribute(
-      'position',
-      new THREE.Float32BufferAttribute(vertices, 3)
-    );
-    geometry.computeVertexNormals();
-
-    const material = new THREE.MeshStandardMaterial({
-      color: 0x00cc88,
-      transparent: true,
-      opacity: 0.55,
-      side: THREE.DoubleSide
-    });
-
-    const mesh = new THREE.Mesh(geometry, material);
-    facesGroup.add(mesh);
-
-    faces.push({
-      points: [...selectedPoints],
-      mesh
-    });
-
-    for (let i = 0; i < selectedPoints.length; i++) {
-      const a = selectedPoints[i];
-      const b = selectedPoints[(i + 1) % selectedPoints.length];
-      createEdgeIfNeeded(a, b);
+    for (let i = 0; i < oriented.length; i++) {
+      createEdgeIfNeeded(oriented[i], oriented[(i + 1) % oriented.length]);
     }
 
     clearSelection();
@@ -774,6 +1065,7 @@
   });
 
   function createEdgeIfNeeded(pointA, pointB) {
+    if (pointA === pointB) return;
     const exists = edges.some(edge =>
       (edge.a === pointA && edge.b === pointB) ||
       (edge.a === pointB && edge.b === pointA)
@@ -784,11 +1076,11 @@
       pointA.position,
       pointB.position
     ]);
-
-    const material = new THREE.LineBasicMaterial({ color: 0x00ff88 });
-    const line = new THREE.Line(geometry, material);
+    const line = new THREE.Line(
+      geometry,
+      new THREE.LineBasicMaterial({ color: 0x00ff88 })
+    );
     edgesGroup.add(line);
-
     edges.push({ a: pointA, b: pointB, line });
   }
 
@@ -797,15 +1089,12 @@
       `Точек: ${points.length} | Рёбер: ${edges.length} | Граней: ${faces.length}`;
   }
 
-
-  // ===== Экспорт настоящего меша в OBJ =====
-  // Экспортируются только данные ретопологии, исходная хайполи-модель не включается.
+  // ===== Экспорт OBJ =====
   async function copyOBJ(text) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
-    } catch (error) {
-      // Во встроенном превью clipboard API может быть недоступен.
+    } catch (_) {
       const area = document.createElement('textarea');
       area.value = text;
       area.readOnly = true;
@@ -837,16 +1126,12 @@
     ];
 
     const vertexIndex = new Map();
-
-    // Вершины в тех же координатах, в которых они находятся в сцене.
     points.forEach((point, index) => {
       vertexIndex.set(point, index + 1);
       const p = point.position;
       lines.push(`v ${p.x.toFixed(7)} ${p.y.toFixed(7)} ${p.z.toFixed(7)}`);
     });
 
-    // Экспортируем реальные полигоны: треугольники остаются треугольниками,
-    // четырёхугольники — квадами. OBJ сам по себе является форматом меша.
     let exportedFaces = 0;
     for (const face of faces) {
       const ids = face.points.map(point => vertexIndex.get(point));
@@ -865,8 +1150,6 @@
       return;
     }
 
-    // Свободные рёбра тоже сохраняем как OBJ line elements.
-    // Стороны полигонов отдельно не дублируем.
     const edgeKey = (a, b) => {
       const ia = vertexIndex.get(a);
       const ib = vertexIndex.get(b);
@@ -906,25 +1189,18 @@
       lastModified: Date.now()
     });
 
-    // Сначала вызываем нативный iPadOS Share Sheet прямо из нажатия кнопки.
-    // В нём пользователь выбирает «Сохранить в Файлы».
     if (navigator.share && navigator.canShare) {
       try {
         if (navigator.canShare({ files: [objFile] })) {
-          await navigator.share({
-            files: [objFile],
-            title: 'Retopology mesh',
-          });
+          await navigator.share({ files: [objFile], title: 'Retopology mesh' });
           return;
         }
       } catch (error) {
-        // Закрытие системного меню пользователем — нормальная отмена.
         if (error && error.name === 'AbortError') return;
         console.warn('Share Sheet export failed:', error);
       }
     }
 
-    // Резерв: обычная загрузка файла. Никакого текстового окна/копирования.
     const url = URL.createObjectURL(objBlob);
     const link = document.createElement('a');
     link.href = url;
@@ -935,7 +1211,6 @@
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
 
-    // Превью может молча проигнорировать загрузку, поэтому подсказываем запасной путь.
     setTimeout(() => {
       alert('Если файл не сохранился, нажми «Копировать OBJ».');
     }, 500);
@@ -946,66 +1221,44 @@
 
   document.getElementById('clearBtn').addEventListener('click', () => {
     if (!currentModel) return;
-
     scene.remove(currentModel);
     currentModel.traverse(child => {
       if (child.isMesh) {
         child.geometry.dispose();
         if (Array.isArray(child.material)) {
-          child.material.forEach(material => material.dispose());
+          child.material.forEach(m => m.dispose());
         } else {
           child.material.dispose();
         }
       }
     });
-
     currentModel = null;
     highPolyMeshes = [];
   });
 
   document.getElementById('clearAllBtn').addEventListener('click', () => {
-    [pointsGroup, edgesGroup, facesGroup].forEach(group => {
-      while (group.children.length) {
-        const child = group.children[0];
-        group.remove(child);
-        child.geometry?.dispose();
-        if (Array.isArray(child.material)) {
-          child.material.forEach(material => material.dispose());
-        } else {
-          child.material?.dispose();
-        }
-      }
-    });
-
-    points.length = 0;
-    edges.length = 0;
-    faces.length = 0;
-    selectedPoints = [];
-    weldTargetPoint = null;
-    nextPointId = 0;
+    if (points.length > 0 || faces.length > 0) pushUndoSnapshot();
+    clearTopologyObjects();
+    clearExtrudePreview();
+    setWeldHighlights([]);
     dragPoint = null;
+    extrudeState = null;
     dragPointerId = null;
     dragPointerType = null;
     dragStarted = false;
-
     updateInfo();
     updateActionButtons();
   });
 
-  // Постоянный экранный размер точек.
   const POINT_SCREEN_SIZE = 10;
 
   function updatePointScreenSizes() {
     const viewportHeight = renderer.domElement.clientHeight || window.innerHeight;
-    const halfFovTangent = Math.tan(
-      THREE.MathUtils.degToRad(camera.fov * 0.5)
-    );
+    const halfFovTangent = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
 
     for (const point of points) {
       const distance = camera.position.distanceTo(point.position);
-      const worldUnitsPerPixel =
-        (2 * distance * halfFovTangent) / viewportHeight;
-
+      const worldUnitsPerPixel = (2 * distance * halfFovTangent) / viewportHeight;
       const desiredWorldDiameter = POINT_SCREEN_SIZE * worldUnitsPerPixel;
       point.mesh.scale.setScalar(desiredWorldDiameter / 0.03);
     }
