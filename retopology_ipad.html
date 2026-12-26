@@ -54,6 +54,7 @@
     }
     #faceBtn, #flipBtn { display: none; background: #388e3c; color: white; }
     #flipBtn { background: #6a1b9a; }
+    #recalcNormalsBtn { background: #087f68; color: white; font-weight: 600; }
     #deleteBtn { display: none; background: #b71c1c; color: white; }
     #multiSelectBtn.active, #autoWeldBtn.active, #extrudeEdgeBtn.active, #modelSolidBtn.active, #ringLoopBtn.active {
       background: #1976d2;
@@ -125,11 +126,12 @@
   <button id="copyBtn">Копировать OBJ</button>
   <button id="faceBtn">Создать грань</button>
   <button id="flipBtn">Развернуть грани</button>
+  <button id="recalcNormalsBtn">Ориентировать по хайполи</button>
   <button id="deleteBtn">Удалить выбранные</button>
   <div class="hint">
     iPad: стилус — точки/тянуть ребро, пальцы — камера<br>
     ПК: ЛКМ — точки/тянуть ребро, ПКМ/СКМ или Alt+ЛКМ — камера<br>
-    Грани: зелёная — лицевая сторона к камере, красная — обратная, оранжевая — вырожденная. Нож режет только видимую грань. | Кольцевой луп: два поперечных штриха | Ctrl/Cmd+Z — Undo
+    Цвет: зелёный — нормаль совпадает с хайполи; красный — направлена против неё. Кнопка согласует соседей и при необходимости переворачивает всю сетку целиком. Нож режет только видимую грань. | Кольцевой луп: два поперечных штриха | Ctrl/Cmd+Z — Undo
   </div>
 </div>
 
@@ -870,15 +872,77 @@
     return { normal, center };
   }
 
+  function getNearestHighPolyNormal(worldPosition) {
+    if (!highPolyMeshes.length) return null;
+
+    const closest = new THREE.Vector3();
+    let bestDistanceSq = Infinity;
+    let bestNormal = null;
+
+    // Compare against the closest source-surface triangle, regardless of
+    // camera visibility. This makes the color a true surface-orientation
+    // diagnostic for both front and back sides of the retopology.
+    for (const mesh of highPolyMeshes) {
+      if (!mesh.geometry) continue;
+      mesh.updateWorldMatrix(true, false);
+      const geometry = mesh.geometry;
+      const position = geometry.getAttribute('position');
+      if (!position) continue;
+      const index = geometry.index;
+      const count = index ? index.count : position.count;
+      const start = geometry.drawRange?.start ?? 0;
+      const drawCount = Number.isFinite(geometry.drawRange?.count)
+        ? geometry.drawRange.count : count;
+      const end = Math.min(count, start + drawCount);
+
+      const a = new THREE.Vector3();
+      const b = new THREE.Vector3();
+      const c = new THREE.Vector3();
+      const ab = new THREE.Vector3();
+      const ac = new THREE.Vector3();
+
+      for (let i = start; i + 2 < end; i += 3) {
+        const ia = index ? index.getX(i) : i;
+        const ib = index ? index.getX(i + 1) : i + 1;
+        const ic = index ? index.getX(i + 2) : i + 2;
+        a.fromBufferAttribute(position, ia).applyMatrix4(mesh.matrixWorld);
+        b.fromBufferAttribute(position, ib).applyMatrix4(mesh.matrixWorld);
+        c.fromBufferAttribute(position, ic).applyMatrix4(mesh.matrixWorld);
+
+        const triangle = new THREE.Triangle(a, b, c);
+        triangle.closestPointToPoint(worldPosition, closest);
+        const distanceSq = closest.distanceToSquared(worldPosition);
+        if (distanceSq < bestDistanceSq) {
+          bestDistanceSq = distanceSq;
+          ab.subVectors(b, a);
+          ac.subVectors(c, a);
+          const n = ab.cross(ac);
+          if (n.lengthSq() > 1e-14) bestNormal = n.normalize().clone();
+        }
+      }
+    }
+    return bestNormal;
+  }
+
   function updateFaceOrientationColor(face) {
     const { normal, center } = getFaceNormalAndCenter(face);
     if (normal.lengthSq() < 1e-14) {
       face.mesh.material.color.set(0xffa52b); // orange = degenerate/undefined
       return;
     }
-    const toCamera = new THREE.Vector3().subVectors(camera.position, center).normalize();
-    const frontFacing = normal.dot(toCamera) >= 0;
-    face.mesh.material.color.set(frontFacing ? 0x00e699 : 0xff4b45);
+
+    const sourceNormal = getNearestHighPolyNormal(center);
+    if (!sourceNormal) {
+      // Without a source mesh, retain the camera-relative diagnostic.
+      const toCamera = new THREE.Vector3().subVectors(camera.position, center).normalize();
+      face.mesh.material.color.set(normal.dot(toCamera) >= 0 ? 0x00e699 : 0xff4b45);
+      return;
+    }
+
+    // Green = retopo face normal agrees with the high-poly outward normal.
+    // Red = retopo face normal points against the high-poly surface normal.
+    const agreement = normal.dot(sourceNormal);
+    face.mesh.material.color.set(agreement >= 0 ? 0x00e699 : 0xff4b45);
   }
 
   function faceAreaVector(pointsList) {
@@ -1973,6 +2037,116 @@
     deleteBtn.style.display =
       selectedPoints.length > 0 ? 'inline-block' : 'none';
   }
+
+  // Recalculate winding for the whole retopology without requiring selection.
+  // Adjacent faces must traverse their shared edge in opposite directions.
+  // Then choose the global orientation so the majority faces the current view.
+  function recalculateAllFaceNormals() {
+    if (!faces.length) {
+      alert('Пока нет граней для пересчёта нормалей.');
+      return;
+    }
+
+    pushUndoSnapshot();
+
+    // Build edge adjacency by actual vertex references.
+    const pointIndex = new Map(points.map((point, index) => [point, index]));
+    const edgeUse = new Map();
+
+    for (let fi = 0; fi < faces.length; fi++) {
+      const pts = faces[fi].points;
+      for (let i = 0; i < pts.length; i++) {
+        const a = pointIndex.get(pts[i]);
+        const b = pointIndex.get(pts[(i + 1) % pts.length]);
+        if (a === undefined || b === undefined || a === b) continue;
+        const lo = Math.min(a, b), hi = Math.max(a, b);
+        const key = `${lo}:${hi}`;
+        const direction = a === lo ? 1 : -1;
+        if (!edgeUse.has(key)) edgeUse.set(key, []);
+        edgeUse.get(key).push({ faceIndex: fi, direction });
+      }
+    }
+
+    const adjacency = faces.map(() => []);
+    for (const uses of edgeUse.values()) {
+      if (uses.length < 2) continue;
+      for (let i = 0; i < uses.length; i++) {
+        for (let j = i + 1; j < uses.length; j++) {
+          const a = uses[i], b = uses[j];
+          const mustFlip = a.direction === b.direction;
+          adjacency[a.faceIndex].push({ faceIndex: b.faceIndex, mustFlip });
+          adjacency[b.faceIndex].push({ faceIndex: a.faceIndex, mustFlip });
+        }
+      }
+    }
+
+    // Make neighboring faces traverse every shared edge in opposite directions.
+    const flipState = new Array(faces.length).fill(null);
+    for (let root = 0; root < faces.length; root++) {
+      if (flipState[root] !== null) continue;
+      flipState[root] = false;
+      const queue = [root];
+      for (let q = 0; q < queue.length; q++) {
+        const current = queue[q];
+        for (const link of adjacency[current]) {
+          const expected = flipState[current] !== link.mustFlip;
+          if (flipState[link.faceIndex] === null) {
+            flipState[link.faceIndex] = expected;
+            queue.push(link.faceIndex);
+          }
+        }
+      }
+    }
+    for (let i = 0; i < faces.length; i++) {
+      if (flipState[i]) faces[i].points.reverse();
+    }
+
+    // Decide the global side from the actual current color test.
+    // If most faces disagree with the high-poly reference, invert the entire
+    // consistently connected topology together. A global flip preserves all
+    // shared-edge relationships, unlike flipping faces independently.
+    let green = 0, red = 0, invalid = 0;
+    for (const face of faces) {
+      const { normal, center } = getFaceNormalAndCenter(face);
+      if (normal.lengthSq() < 1e-14) { invalid++; continue; }
+      const sourceNormal = getNearestHighPolyNormal(center);
+      if (!sourceNormal) { invalid++; continue; }
+      if (normal.dot(sourceNormal) >= 0) green++;
+      else red++;
+    }
+
+    let globallyFlipped = false;
+    if (red > green) {
+      for (const face of faces) face.points.reverse();
+      globallyFlipped = true;
+    }
+
+    // Rebuild meshes and refresh the diagnostic colors.
+    for (const face of faces) rebuildFaceGeometry(face);
+    updateInfo();
+
+    green = 0; red = 0; invalid = 0;
+    for (const face of faces) {
+      const { normal, center } = getFaceNormalAndCenter(face);
+      if (normal.lengthSq() < 1e-14) { invalid++; continue; }
+      const sourceNormal = getNearestHighPolyNormal(center);
+      if (!sourceNormal) { invalid++; continue; }
+      if (normal.dot(sourceNormal) >= 0) green++;
+      else red++;
+    }
+
+    const button = document.getElementById('recalcNormalsBtn');
+    button.textContent = 'Нормали пересчитаны';
+    setTimeout(() => { button.textContent = 'Ориентировать по хайполи'; }, 1400);
+
+    alert(
+      `Готово. Согласованы общие рёбра. ${globallyFlipped ? 'Вся сетка перевёрнута целиком. ' : ''}` +
+      `Совпадают с хайполи: ${green}. Противоположны: ${red}. Вырождены/без ориентира: ${invalid}.`
+    );
+  }
+
+  document.getElementById('recalcNormalsBtn')
+    .addEventListener('click', recalculateAllFaceNormals);
 
   document.getElementById('flipBtn').addEventListener('click', () => {
     const matching = faces.filter(face =>
