@@ -14,7 +14,6 @@
       user-select: none;
     }
 
-    /* Вертикальная панель управления под левую руку */
     #ui {
       position: absolute;
       top: 12px;
@@ -53,13 +52,16 @@
       color: white;
       font-size: 12px;
     }
-    #faceBtn { display: none; background: #388e3c; color: white; }
+    #faceBtn, #flipBtn { display: none; background: #388e3c; color: white; }
+    #flipBtn { background: #6a1b9a; }
     #deleteBtn { display: none; background: #b71c1c; color: white; }
-    #multiSelectBtn.active, #autoWeldBtn.active, #extrudeEdgeBtn.active {
+    #multiSelectBtn.active, #autoWeldBtn.active, #extrudeEdgeBtn.active, #modelSolidBtn.active, #ringLoopBtn.active {
       background: #1976d2;
       color: white;
     }
     #undoBtn { background: #424242; color: white; }
+    #projectAllBtn { background: #6b4b91; color: white; font-weight: 600; }
+    #knifeBtn { background: #8b4b37; color: white; font-weight: 600; }
     #clearBtn, #clearAllBtn { background: #e6e6e6; color: #171717; }
     #exportBtn { background: #1565c0; color: white; font-weight: 600; }
     #copyBtn { background: #2c3e50; color: white; }
@@ -104,21 +106,30 @@
 <body>
 
 <div id="ui">
-  <input type="file" id="fileInput" accept=".obj">
+  <input type="file" id="fileInput" accept=".obj,.glb,.gltf,.fbx">
+  <button id="saveProjectBtn">Сохранить проект GLB</button>
+  <button id="openProjectBtn">Открыть проект GLB</button>
+  <input type="file" id="projectInput" accept=".glb" style="display:none">
+  <button id="modelSolidBtn" class="active">Модель: малина-фиолет</button>
   <button id="extrudeEdgeBtn" class="active">Тянуть ребро: вкл</button>
+  <button id="ringLoopBtn">Кольцевой луп: выкл</button>
   <button id="multiSelectBtn">Мультивыбор: выкл</button>
   <button id="autoWeldBtn" class="active">Автосварка: вкл</button>
+  <button id="projectAllBtn">Прижать сетку к поверхности</button>
+  <button id="knifeBtn">Нож: выкл</button>
+  <button id="wrapBtn">Обволочь хайполи</button>
   <button id="undoBtn">Отменить (Undo)</button>
   <button id="clearBtn">Очистить модель</button>
   <button id="clearAllBtn">Очистить всё</button>
   <button id="exportBtn">Экспорт топологии OBJ</button>
   <button id="copyBtn">Копировать OBJ</button>
   <button id="faceBtn">Создать грань</button>
+  <button id="flipBtn">Развернуть грани</button>
   <button id="deleteBtn">Удалить выбранные</button>
   <div class="hint">
     iPad: стилус — точки/тянуть ребро, пальцы — камера<br>
     ПК: ЛКМ — точки/тянуть ребро, ПКМ/СКМ или Alt+ЛКМ — камера<br>
-    Shift + клик — мультивыбор | Ctrl/Cmd+Z — Undo
+    Грани: зелёная — лицевая сторона к камере, красная — обратная, оранжевая — вырожденная. Нож режет только видимую грань. | Кольцевой луп: два поперечных штриха | Ctrl/Cmd+Z — Undo
   </div>
 </div>
 
@@ -128,6 +139,9 @@
   import * as THREE from 'three';
   import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
   import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
+  import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+  import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+  import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x1a1a1a);
@@ -136,6 +150,7 @@
     60, window.innerWidth / window.innerHeight, 0.1, 1000
   );
   camera.position.set(0, 1.5, 4);
+  scene.add(camera);
 
   const renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -154,13 +169,55 @@
     TWO: THREE.TOUCH.DOLLY_PAN
   };
 
-  const light = new THREE.DirectionalLight(0xffffff, 1.3);
-  light.position.set(3, 5, 4);
-  scene.add(light);
-  scene.add(new THREE.AmbientLight(0x404040, 0.6));
+  // Рассеянный купольный свет + подсветка от камеры, чтобы не было чёрных провалов
+  const hemiLight = new THREE.HemisphereLight(0xf3c6e8, 0x4b2458, 1.45);
+  scene.add(hemiLight);
+
+  const headLight = new THREE.DirectionalLight(0xffe6f7, 0.85);
+  headLight.position.set(0.3, 0.8, 2.5);
+  camera.add(headLight);
+
+  const backFillLight = new THREE.DirectionalLight(0xd9a7ff, 0.55);
+  backFillLight.position.set(-4, -2, -4);
+  scene.add(backFillLight);
+
+  scene.add(new THREE.AmbientLight(0x7a4b76, 0.65));
 
   let currentModel = null;
   let highPolyMeshes = [];
+  let modelSolidMode = true;
+
+  function createHighPolyMaterial() {
+    if (modelSolidMode) {
+      return new THREE.MeshStandardMaterial({
+        color: 0x9b3d86,
+        roughness: 0.82,
+        metalness: 0.05,
+        wireframe: false,
+        transparent: false,
+        opacity: 1,
+        polygonOffset: true,
+        polygonOffsetFactor: 2,
+        polygonOffsetUnits: 2
+      });
+    }
+    return new THREE.MeshStandardMaterial({
+      color: 0x88aaff,
+      wireframe: true,
+      transparent: true,
+      opacity: 0.45
+    });
+  }
+
+  function applyHighPolyMaterial() {
+    for (const child of highPolyMeshes) {
+      if (child.material) {
+        if (Array.isArray(child.material)) child.material.forEach(m => m.dispose());
+        else child.material.dispose();
+      }
+      child.material = createHighPolyMaterial();
+    }
+  }
 
   const points = [];
   const edges = [];
@@ -185,7 +242,6 @@
   const EDGE_HIT_SCREEN_RADIUS = 16;
   let weldTargets = [];
 
-  // ===== Undo стек =====
   const undoStack = [];
   const MAX_UNDO = 40;
 
@@ -260,7 +316,16 @@
     updateInfo();
   }
 
-  // ===== UI кнопки =====
+  const modelSolidBtn = document.getElementById('modelSolidBtn');
+  modelSolidBtn.addEventListener('click', () => {
+    modelSolidMode = !modelSolidMode;
+    modelSolidBtn.textContent = modelSolidMode
+      ? 'Модель: малина-фиолет'
+      : 'Модель: сетка';
+    modelSolidBtn.classList.toggle('active', modelSolidMode);
+    applyHighPolyMaterial();
+  });
+
   const extrudeEdgeBtn = document.getElementById('extrudeEdgeBtn');
   extrudeEdgeBtn.addEventListener('click', () => {
     extrudeEdgeEnabled = !extrudeEdgeEnabled;
@@ -291,10 +356,363 @@
 
   document.getElementById('undoBtn').addEventListener('click', undoLastAction);
 
+
+  // ===== Инструмент кольцевого лупа =====
+  let ringLoopMode = false;
+  let ringLoopStage = 0; // 0 — первое поперечное движение, 1 — второе вдоль конечности
+  let ringGesture = null;
+  let knifeMode = false;
+  let knifeGesture = null;
+  let knifePreviewLine = null;
+  let ringFirstStroke = null;
+  let ringPreviewLine = null;
+
+  const ringLoopBtn = document.getElementById('ringLoopBtn');
+  ringLoopBtn.addEventListener('click', () => {
+    ringLoopMode = !ringLoopMode;
+    ringLoopStage = 0;
+    ringGesture = null;
+    ringFirstStroke = null;
+    clearRingPreview();
+    ringLoopBtn.textContent = ringLoopMode
+      ? 'Кольцевой луп: рисуем 1/2'
+      : 'Кольцевой луп: выкл';
+    ringLoopBtn.classList.toggle('active', ringLoopMode);
+  });
+
+  function clearRingPreview() {
+    if (!ringPreviewLine) return;
+    previewGroup.remove(ringPreviewLine);
+    ringPreviewLine.geometry.dispose();
+    ringPreviewLine.material.dispose();
+    ringPreviewLine = null;
+  }
+
+  function updateRingPreview(a, b, color = 0xffc857) {
+    clearRingPreview();
+    const geometry = new THREE.BufferGeometry().setFromPoints([a, b]);
+    const material = new THREE.LineDashedMaterial({
+      color, dashSize: 0.035, gapSize: 0.02, linewidth: 1
+    });
+    ringPreviewLine = new THREE.Line(geometry, material);
+    ringPreviewLine.computeLineDistances();
+    ringPreviewLine.renderOrder = 5;
+    previewGroup.add(ringPreviewLine);
+  }
+
+  function getSurfacePointFromEvent(event) {
+    setMouseFromEvent(event);
+    const hits = raycaster.intersectObjects(highPolyMeshes, true);
+    return hits.length ? hits[0].point.clone() : null;
+  }
+
+  function finishRingStroke(event) {
+    if (!ringGesture || event.pointerId !== ringGesture.pointerId) return;
+    const finalPoint = getSurfacePointFromEvent(event);
+    if (finalPoint) ringGesture.last = finalPoint;
+
+    const gesture = ringGesture;
+    ringGesture = null;
+    try {
+      if (renderer.domElement.hasPointerCapture?.(event.pointerId)) {
+        renderer.domElement.releasePointerCapture(event.pointerId);
+      }
+    } catch (_) {}
+
+    controls.enabled = true;
+    if (!gesture.first || !gesture.last ||
+        gesture.first.distanceTo(gesture.last) < 0.015) {
+      alert('Не удалось определить штрих на поверхности. Попробуй ещё раз.');
+      return;
+    }
+
+    if (ringLoopStage === 0) {
+      ringFirstStroke = {
+        a: gesture.first.clone(),
+        b: gesture.last.clone(),
+        center: gesture.first.clone().add(gesture.last).multiplyScalar(0.5)
+      };
+      ringLoopStage = 1;
+      ringLoopBtn.textContent = 'Кольцевой луп: рисуем 2/2';
+      updateRingPreview(ringFirstStroke.a, ringFirstStroke.b);
+      return;
+    }
+
+    const secondStroke = {
+      a: gesture.first.clone(),
+      b: gesture.last.clone(),
+      center: gesture.first.clone().add(gesture.last).multiplyScalar(0.5)
+    };
+
+    // Оба жеста поперечные. Ось конечности определяется по расстоянию
+    // между центрами первого и второго поперечных штрихов.
+    const centerA = ringFirstStroke.center.clone();
+    const centerB = secondStroke.center.clone();
+    const axis = new THREE.Vector3().subVectors(centerB, centerA);
+
+    if (axis.length() < 0.025) {
+      alert('Второй поперечный штрих должен быть ниже или выше первого вдоль конечности.');
+      ringLoopStage = 1;
+      return;
+    }
+    axis.normalize();
+
+    const rawCount = window.prompt(
+      'Сколько полигонов (сегментов) в кольце? Варианты: 8, 12, 16, 24',
+      '8'
+    );
+    if (rawCount === null) {
+      ringLoopStage = 0;
+      ringFirstStroke = null;
+      clearRingPreview();
+      ringLoopMode = false;
+      ringLoopBtn.textContent = 'Кольцевой луп: выкл';
+      ringLoopBtn.classList.remove('active');
+      return;
+    }
+
+    const count = Number.parseInt(rawCount, 10);
+    if (![8, 12, 16, 24].includes(count)) {
+      alert('Выбери 8, 12, 16 или 24.');
+      ringLoopStage = 1;
+      return;
+    }
+
+    const ringA = extractSurfaceLoop(centerA, axis, count);
+    const ringB = extractSurfaceLoop(centerB, axis, count);
+    if (!ringA || !ringB) {
+      alert('Не получилось выделить замкнутый контур. Попробуй на более ровном и изолированном участке конечности, а второй штрих проведи вдоль неё.');
+      ringLoopStage = 0;
+      ringFirstStroke = null;
+      clearRingPreview();
+      ringLoopMode = false;
+      ringLoopBtn.textContent = 'Кольцевой луп: выкл';
+      ringLoopBtn.classList.remove('active');
+      return;
+    }
+
+    pushUndoSnapshot();
+    const alignedB = alignRingToReference(ringA, ringB);
+    const ptsA = ringA.map(pos => createPointObject(pos));
+    const ptsB = alignedB.map(pos => createPointObject(pos));
+
+    for (let i = 0; i < count; i++) {
+      const next = (i + 1) % count;
+      createEdgeIfNeeded(ptsA[i], ptsA[next]);
+      createEdgeIfNeeded(ptsB[i], ptsB[next]);
+      const quad = orientPointsForView(
+        [ptsA[i], ptsA[next], ptsB[next], ptsB[i]]
+      );
+      createFaceObject(quad);
+      for (let k = 0; k < 4; k++) {
+        createEdgeIfNeeded(quad[k], quad[(k + 1) % 4]);
+      }
+    }
+
+    clearSelection();
+    updateInfo();
+    clearRingPreview();
+    ringLoopStage = 0;
+    ringFirstStroke = null;
+    ringLoopMode = false;
+    ringLoopBtn.textContent = 'Кольцевой луп: выкл';
+    ringLoopBtn.classList.remove('active');
+  }
+
+  function alignRingToReference(reference, candidate) {
+    const n = reference.length;
+    let best = null;
+    let bestCost = Infinity;
+
+    for (const reversed of [false, true]) {
+      for (let shift = 0; shift < n; shift++) {
+        const ordered = Array.from({ length: n }, (_, i) => {
+          const index = reversed ? (shift - i + n * 2) % n : (shift + i) % n;
+          return candidate[index];
+        });
+        let cost = 0;
+        for (let i = 0; i < n; i++) {
+          cost += reference[i].distanceToSquared(ordered[i]);
+        }
+        if (cost < bestCost) {
+          bestCost = cost;
+          best = ordered;
+        }
+      }
+    }
+    return best;
+  }
+
+  // Пересекаем хайполи плоскостью, перпендикулярной оси конечности,
+  // собираем сегменты в замкнутые контуры и равномерно пересэмплируем контур.
+  function extractSurfaceLoop(center, axis, count) {
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(axis, center);
+    const segments = [];
+    const bounds = new THREE.Box3();
+
+    for (const mesh of highPolyMeshes) {
+      mesh.updateWorldMatrix(true, false);
+      const geometry = mesh.geometry;
+      const position = geometry.attributes.position;
+      const index = geometry.index;
+      if (!position) continue;
+
+      const getVertex = i => new THREE.Vector3(
+        position.getX(i), position.getY(i), position.getZ(i)
+      ).applyMatrix4(mesh.matrixWorld);
+
+      const triangleCount = index ? index.count / 3 : position.count / 3;
+      for (let t = 0; t < triangleCount; t++) {
+        const ia = index ? index.getX(t * 3) : t * 3;
+        const ib = index ? index.getX(t * 3 + 1) : t * 3 + 1;
+        const ic = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+        const tri = [getVertex(ia), getVertex(ib), getVertex(ic)];
+        tri.forEach(v => bounds.expandByPoint(v));
+        const distances = tri.map(v => plane.distanceToPoint(v));
+        const hits = [];
+
+        for (let e = 0; e < 3; e++) {
+          const a = tri[e];
+          const b = tri[(e + 1) % 3];
+          const da = distances[e];
+          const db = distances[(e + 1) % 3];
+
+          if (Math.abs(da) < 1e-8 && Math.abs(db) < 1e-8) continue;
+          if ((da <= 0 && db >= 0) || (da >= 0 && db <= 0)) {
+            const denom = da - db;
+            if (Math.abs(denom) < 1e-12) continue;
+            const f = da / denom;
+            if (f >= -1e-8 && f <= 1 + 1e-8) {
+              const p = a.clone().lerp(b, THREE.MathUtils.clamp(f, 0, 1));
+              if (!hits.some(q => q.distanceToSquared(p) < 1e-12)) hits.push(p);
+            }
+          }
+        }
+        if (hits.length >= 2) {
+          let pair = [hits[0], hits[1]];
+          if (hits.length > 2) {
+            let maxD = -1;
+            for (let i = 0; i < hits.length; i++) {
+              for (let j = i + 1; j < hits.length; j++) {
+                const d = hits[i].distanceToSquared(hits[j]);
+                if (d > maxD) { maxD = d; pair = [hits[i], hits[j]]; }
+              }
+            }
+          }
+          if (pair[0].distanceToSquared(pair[1]) > 1e-12) {
+            segments.push(pair);
+          }
+        }
+      }
+    }
+
+    if (segments.length < 8) return null;
+    const diagonal = Math.max(bounds.getSize(new THREE.Vector3()).length(), 1);
+    const tolerance = diagonal * 0.00008;
+    const keyFor = p => [
+      Math.round(p.x / tolerance),
+      Math.round(p.y / tolerance),
+      Math.round(p.z / tolerance)
+    ].join(',');
+
+    const nodes = new Map();
+    function getNode(p) {
+      const key = keyFor(p);
+      if (!nodes.has(key)) nodes.set(key, { key, p: p.clone(), links: [] });
+      return nodes.get(key);
+    }
+
+    for (const [a, b] of segments) {
+      const na = getNode(a);
+      const nb = getNode(b);
+      if (na !== nb && !na.links.includes(nb)) {
+        na.links.push(nb);
+        nb.links.push(na);
+      }
+    }
+
+    const visitedEdges = new Set();
+    const edgeKey = (a, b) => a.key < b.key ? `${a.key}|${b.key}` : `${b.key}|${a.key}`;
+    const loops = [];
+
+    for (const node of nodes.values()) {
+      for (const next of node.links) {
+        const firstKey = edgeKey(node, next);
+        if (visitedEdges.has(firstKey)) continue;
+
+        const path = [node.p.clone()];
+        let previous = node;
+        let current = next;
+        visitedEdges.add(firstKey);
+        let closed = false;
+
+        for (let guard = 0; guard < nodes.size + 4; guard++) {
+          path.push(current.p.clone());
+          if (current === node) { closed = true; break; }
+          const options = current.links.filter(n => n !== previous);
+          if (!options.length) break;
+          let chosen = options[0];
+          if (options.length > 1) {
+            // На развилках выбираем продолжение с наименьшим поворотом.
+            const incoming = new THREE.Vector3().subVectors(current.p, previous.p).normalize();
+            let bestDot = -Infinity;
+            for (const option of options) {
+              const outgoing = new THREE.Vector3().subVectors(option.p, current.p).normalize();
+              const dot = incoming.dot(outgoing);
+              if (dot > bestDot) { bestDot = dot; chosen = option; }
+            }
+          }
+          const k = edgeKey(current, chosen);
+          if (visitedEdges.has(k) && chosen !== node) break;
+          visitedEdges.add(k);
+          previous = current;
+          current = chosen;
+        }
+
+        if (closed && path.length >= 9) {
+          path.pop();
+          loops.push(path);
+        }
+      }
+    }
+
+    if (!loops.length) return null;
+    loops.sort((a, b) => {
+      const centroid = loop => loop.reduce((sum, p) => sum.add(p), new THREE.Vector3()).divideScalar(loop.length);
+      return centroid(a).distanceToSquared(center) - centroid(b).distanceToSquared(center);
+    });
+
+    const sourceLoop = loops[0];
+    const lengths = [];
+    let perimeter = 0;
+    for (let i = 0; i < sourceLoop.length; i++) {
+      const len = sourceLoop[i].distanceTo(sourceLoop[(i + 1) % sourceLoop.length]);
+      lengths.push(len);
+      perimeter += len;
+    }
+    if (perimeter <= 1e-6) return null;
+
+    const result = [];
+    for (let k = 0; k < count; k++) {
+      const target = perimeter * k / count;
+      let accumulated = 0;
+      for (let i = 0; i < sourceLoop.length; i++) {
+        const len = lengths[i];
+        if (accumulated + len >= target || i === sourceLoop.length - 1) {
+          const f = len > 1e-9 ? (target - accumulated) / len : 0;
+          result.push(sourceLoop[i].clone().lerp(sourceLoop[(i + 1) % sourceLoop.length], THREE.MathUtils.clamp(f, 0, 1)));
+          break;
+        }
+        accumulated += len;
+      }
+    }
+    return result.length === count ? result : null;
+  }
+
+
   const raycaster = new THREE.Raycaster();
   const mouse = new THREE.Vector2();
 
-  // Состояние перетаскивания точки
   let dragPoint = null;
   let dragPointerId = null;
   let dragPointerType = null;
@@ -304,7 +722,6 @@
   let dragStarted = false;
   const dragThreshold = 5;
 
-  // Состояние вытягивания ребра
   let extrudeState = null;
   let previewMesh = null;
   let previewOutline = null;
@@ -319,9 +736,14 @@
   function createPointObject(position, id = nextPointId++) {
     const sphere = new THREE.Mesh(
       new THREE.SphereGeometry(0.015, 12, 12),
-      new THREE.MeshBasicMaterial({ color: 0xff4444 })
+      new THREE.MeshBasicMaterial({
+        color: 0xff514d,
+        depthTest: true,
+        depthWrite: false
+      })
     );
     sphere.position.copy(position);
+    sphere.renderOrder = 3;
     pointsGroup.add(sphere);
 
     const pt = { id, position: position.clone(), mesh: sphere };
@@ -329,7 +751,6 @@
     return pt;
   }
 
-  // Авто-ориентация порядка вершин по камере / хайполи-нормали
   function orientPointsForView(pts, referenceNormal = null) {
     if (pts.length < 3) return pts;
     const p0 = pts[0].position;
@@ -358,46 +779,143 @@
   }
 
   function buildFaceGeometry(pts) {
-    const p = pts.map(item => item.position);
-    const vertices = [];
-
-    if (p.length === 3) {
-      vertices.push(
-        p[0].x, p[0].y, p[0].z,
-        p[1].x, p[1].y, p[1].z,
-        p[2].x, p[2].y, p[2].z
-      );
-    } else if (p.length === 4) {
-      vertices.push(
-        p[0].x, p[0].y, p[0].z,
-        p[1].x, p[1].y, p[1].z,
-        p[2].x, p[2].y, p[2].z,
-        p[0].x, p[0].y, p[0].z,
-        p[2].x, p[2].y, p[2].z,
-        p[3].x, p[3].y, p[3].z
-      );
+    const geometry = new THREE.BufferGeometry();
+    if (!Array.isArray(pts) || pts.length < 3) {
+      geometry.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
+      return geometry;
     }
 
-    const geometry = new THREE.BufferGeometry();
+    const positions = pts.map(point => point.position);
+    const origin = positions[0];
+
+    // Project the polygon to its dominant 2D plane for robust ear-clipping.
+    // This supports triangles, quads and n-gons produced by Knife cuts.
+    const normal = new THREE.Vector3();
+    for (let i = 0; i < positions.length; i++) {
+      const a = positions[i];
+      const b = positions[(i + 1) % positions.length];
+      normal.x += (a.y - b.y) * (a.z + b.z);
+      normal.y += (a.z - b.z) * (a.x + b.x);
+      normal.z += (a.x - b.x) * (a.y + b.y);
+    }
+
+    if (normal.lengthSq() < 1e-12) {
+      geometry.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
+      geometry.computeBoundingSphere();
+      return geometry;
+    } else {
+      normal.normalize();
+    }
+
+    const abs = [Math.abs(normal.x), Math.abs(normal.y), Math.abs(normal.z)];
+    let uAxis, vAxis;
+    if (abs[0] >= abs[1] && abs[0] >= abs[2]) {
+      uAxis = 'y'; vAxis = 'z';
+    } else if (abs[1] >= abs[2]) {
+      uAxis = 'x'; vAxis = 'z';
+    } else {
+      uAxis = 'x'; vAxis = 'y';
+    }
+
+    const contour = positions.map(point => new THREE.Vector2(
+      point[uAxis] - origin[uAxis],
+      point[vAxis] - origin[vAxis]
+    ));
+
+    let triangles = [];
+    try {
+      triangles = THREE.ShapeUtils.triangulateShape(contour, []);
+    } catch (error) {
+      console.warn('Polygon triangulation fallback:', error);
+    }
+
+    if (!triangles.length && pts.length === 3) {
+      const area = new THREE.Vector3().crossVectors(
+        positions[1].clone().sub(positions[0]),
+        positions[2].clone().sub(positions[0])
+      );
+      if (area.lengthSq() > 1e-12) triangles = [[0, 1, 2]];
+    }
+
+    const vertices = [];
+    for (const tri of triangles) {
+      for (const index of tri) {
+        const point = positions[index];
+        vertices.push(point.x, point.y, point.z);
+      }
+    }
+
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
     geometry.computeVertexNormals();
     geometry.computeBoundingSphere();
     return geometry;
   }
 
+  function getFaceNormalAndCenter(face) {
+    const pts = face.points;
+    const normal = new THREE.Vector3();
+    const center = new THREE.Vector3();
+    if (!pts || pts.length < 3) return { normal, center };
+
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i].position;
+      const b = pts[(i + 1) % pts.length].position;
+      normal.x += (a.y - b.y) * (a.z + b.z);
+      normal.y += (a.z - b.z) * (a.x + b.x);
+      normal.z += (a.x - b.x) * (a.y + b.y);
+      center.add(a);
+    }
+    center.divideScalar(pts.length);
+    if (normal.lengthSq() > 1e-14) normal.normalize();
+    return { normal, center };
+  }
+
+  function updateFaceOrientationColor(face) {
+    const { normal, center } = getFaceNormalAndCenter(face);
+    if (normal.lengthSq() < 1e-14) {
+      face.mesh.material.color.set(0xffa52b); // orange = degenerate/undefined
+      return;
+    }
+    const toCamera = new THREE.Vector3().subVectors(camera.position, center).normalize();
+    const frontFacing = normal.dot(toCamera) >= 0;
+    face.mesh.material.color.set(frontFacing ? 0x00e699 : 0xff4b45);
+  }
+
+  function faceAreaVector(pointsList) {
+    const n = new THREE.Vector3();
+    if (!pointsList || pointsList.length < 3) return n;
+    for (let i = 0; i < pointsList.length; i++) {
+      const a = pointsList[i].position;
+      const b = pointsList[(i + 1) % pointsList.length].position;
+      n.x += (a.y - b.y) * (a.z + b.z);
+      n.y += (a.z - b.z) * (a.x + b.x);
+      n.z += (a.x - b.x) * (a.y + b.y);
+    }
+    return n;
+  }
+
   function createFaceObject(pts) {
     const geometry = buildFaceGeometry(pts);
-    const material = new THREE.MeshStandardMaterial({
-      color: 0x00cc88,
+    const material = new THREE.MeshBasicMaterial({
+      color: 0x00e699,
       transparent: true,
-      opacity: 0.55,
-      side: THREE.DoubleSide
+      opacity: 0.48,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2
     });
+    // Orientation color is computed from the actual ordered polygon points.
+    // This remains reliable even when ShapeUtils triangulates the display mesh.
+
     const mesh = new THREE.Mesh(geometry, material);
+    mesh.renderOrder = 1;
     facesGroup.add(mesh);
 
     const face = { points: [...pts], mesh };
     faces.push(face);
+    updateFaceOrientationColor(face);
     return face;
   }
 
@@ -405,6 +923,7 @@
     const nextGeo = buildFaceGeometry(face.points);
     face.mesh.geometry.dispose();
     face.mesh.geometry = nextGeo;
+    updateFaceOrientationColor(face);
   }
 
   function updateConnectedGeometry(point) {
@@ -468,6 +987,10 @@
     const screenPos = worldToScreen(worldPos);
     if (!screenPos) return null;
 
+    camera.updateMatrixWorld(true);
+    const cameraSpaceTarget = camera.worldToLocal(worldPos.clone());
+    const targetDepth = -cameraSpaceTarget.z;
+
     let best = null;
     let bestDistance = Infinity;
 
@@ -477,9 +1000,26 @@
       if (!s) continue;
 
       const d = Math.hypot(screenPos.x - s.x, screenPos.y - s.y);
-      if (d <= WELD_SCREEN_RADIUS && d < bestDistance) {
+      if (d > WELD_SCREEN_RADIUS) continue;
+
+      const cameraSpaceCandidate = camera.worldToLocal(point.position.clone());
+      const candidateDepth = -cameraSpaceCandidate.z;
+      const depthDifference = Math.abs(candidateDepth - targetDepth);
+
+      let modelDiagonal = 1;
+      if (currentModel) {
+        const bounds = new THREE.Box3().setFromObject(currentModel);
+        if (!bounds.isEmpty()) {
+          modelDiagonal = Math.max(bounds.getSize(new THREE.Vector3()).length(), 0.001);
+        }
+      }
+      const depthTolerance = Math.max(0.008, modelDiagonal * 0.012);
+      if (depthDifference > depthTolerance) continue;
+
+      const score = d + depthDifference / depthTolerance * 2;
+      if (score < bestDistance) {
         best = point;
-        bestDistance = d;
+        bestDistance = score;
       }
     }
     return best;
@@ -507,12 +1047,15 @@
 
       face.points = face.points.map(point => point === source ? target : point);
 
-      if (new Set(face.points).size < face.points.length) {
+      const uniquePoints = [...new Set(face.points)];
+      const areaVector = faceAreaVector(uniquePoints);
+      if (uniquePoints.length < 3 || areaVector.lengthSq() < 1e-12) {
         facesGroup.remove(face.mesh);
         face.mesh.geometry.dispose();
         face.mesh.material.dispose();
         faces.splice(i, 1);
       } else {
+        face.points = uniquePoints;
         rebuildFaceGeometry(face);
       }
     }
@@ -604,6 +1147,7 @@
         depthWrite: false
       })
     );
+    previewMesh.renderOrder = 4;
     previewGroup.add(previewMesh);
 
     const loopPts = [aPos, bPos, pBPos, pAPos, aPos];
@@ -611,73 +1155,166 @@
       new THREE.BufferGeometry().setFromPoints(loopPts),
       new THREE.LineBasicMaterial({ color: 0x00e5ff })
     );
+    previewOutline.renderOrder = 5;
     previewGroup.add(previewOutline);
   }
 
   function snapWorldToHighPoly(worldPos) {
-    if (highPolyMeshes.length === 0) return { pos: worldPos, normal: null };
-    const camDir = new THREE.Vector3().subVectors(worldPos, camera.position).normalize();
-    const ray = new THREE.Raycaster(camera.position, camDir);
+    if (!highPolyMeshes.length) return { pos: worldPos.clone(), normal: null };
+
+    camera.updateMatrixWorld(true);
+    const ndc = worldPos.clone().project(camera);
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), camera);
     const hits = ray.intersectObjects(highPolyMeshes, true);
-    if (hits.length > 0) {
-      const hit = hits[0];
-      const n = hit.face ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld) : null;
-      return { pos: hit.point.clone(), normal: n };
+    if (!hits.length) return { pos: worldPos.clone(), normal: null };
+
+    const targetCameraPos = camera.worldToLocal(worldPos.clone());
+    const targetDepth = -targetCameraPos.z;
+    let chosenHit = hits[0];
+    let bestDepthDifference = Infinity;
+    let chosenNormal = null;
+
+    for (const hit of hits) {
+      const hitCameraPos = camera.worldToLocal(hit.point.clone());
+      const depthDifference = Math.abs(-hitCameraPos.z - targetDepth);
+      const normal = hit.face
+        ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld).normalize()
+        : null;
+
+      // Prefer the surface layer closest to the intended depth. This avoids
+      // jumping to the far side when multiple surfaces overlap in screen space.
+      const facesCamera = normal
+        ? normal.dot(new THREE.Vector3().subVectors(camera.position, hit.point).normalize()) > -0.05
+        : false;
+      const score = depthDifference + (facesCamera ? 0 : 1e6);
+      if (score < bestDepthDifference) {
+        bestDepthDifference = score;
+        chosenHit = hit;
+        chosenNormal = normal;
+      }
     }
-    return { pos: worldPos, normal: null };
+
+    if (!chosenNormal && chosenHit.face) {
+      chosenNormal = chosenHit.face.normal.clone()
+        .transformDirection(chosenHit.object.matrixWorld).normalize();
+    }
+    return { pos: chosenHit.point.clone(), normal: chosenNormal };
   }
 
-  // ===== Загрузка модели =====
-  document.getElementById('fileInput').addEventListener('change', event => {
-    const file = event.target.files[0];
+  document.getElementById('fileInput').addEventListener('change', async event => {
+    const file = event.target.files?.[0];
     if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = e => {
-      if (currentModel) {
-        scene.remove(currentModel);
-        currentModel.traverse(child => {
-          if (child.isMesh) {
-            child.geometry.dispose();
-            if (Array.isArray(child.material)) {
-              child.material.forEach(m => m.dispose());
-            } else {
-              child.material.dispose();
-            }
-          }
-        });
-        highPolyMeshes = [];
+    const ext = file.name.split('.').pop().toLowerCase();
+    try {
+      let object;
+      const buffer = await file.arrayBuffer();
+      if (ext === 'obj') {
+        object = new OBJLoader().parse(new TextDecoder().decode(buffer));
+      } else if (ext === 'glb' || ext === 'gltf') {
+        const gltf = await new Promise((resolve, reject) =>
+          new GLTFLoader().parse(buffer, '', resolve, reject));
+        object = gltf.scene || gltf.scenes?.[0];
+      } else if (ext === 'fbx') {
+        object = new FBXLoader().parse(buffer, '');
+      } else {
+        throw new Error('Формат не поддерживается. Используй OBJ, GLB, GLTF или FBX.');
       }
+      if (!object) throw new Error('В файле не найдена модель.');
 
-      const loader = new OBJLoader();
-      const object = loader.parse(e.target.result);
-
-      object.traverse(child => {
-        if (child.isMesh) {
-          child.material = new THREE.MeshStandardMaterial({
-            color: 0x88aaff,
-            wireframe: true,
-            transparent: true,
-            opacity: 0.45
-          });
-          highPolyMeshes.push(child);
+      let embeddedProjectNode = null;
+      let embeddedProjectData = null;
+      object.traverse(node => {
+        if (!embeddedProjectData && node.userData?.retopProject) {
+          embeddedProjectNode = node;
+          embeddedProjectData = node.userData.retopProject;
         }
       });
 
-      const box = new THREE.Box3().setFromObject(object);
-      const center = box.getCenter(new THREE.Vector3());
-      object.position.sub(center);
+      if (embeddedProjectData?.format === 'retop-session' &&
+          embeddedProjectData.topology) {
+        let high = null;
+        embeddedProjectNode.traverse(node => {
+          if (!high && node !== embeddedProjectNode && node.name === 'HIGH_POLY') {
+            high = node;
+          }
+        });
+        if (!high) {
+          high = embeddedProjectNode.children.find(child =>
+            child.isMesh || child.children?.length
+          );
+        }
+        if (!high) throw new Error('В GLB-проекте не найдена HIGH_POLY.');
 
-      scene.add(object);
-      currentModel = object;
+        if (currentModel) {
+          scene.remove(currentModel);
+          disposeObjectTree(currentModel);
+        }
+        highPolyMeshes = [];
 
-      const size = box.getSize(new THREE.Vector3()).length();
-      camera.position.set(0, size * 0.3, size * 1.3);
-      controls.target.set(0, 0, 0);
-      controls.update();
-    };
+        high.updateWorldMatrix(true, true);
+        const highWorldMatrix = high.matrixWorld.clone();
+        high.parent?.remove(high);
+        high.matrixAutoUpdate = false;
+        high.matrix.copy(highWorldMatrix);
+        high.matrix.decompose(high.position, high.quaternion, high.scale);
+        high.matrixAutoUpdate = true;
+        high.updateMatrix();
 
-    reader.readAsText(file);
+        currentModel = high;
+        currentModel.traverse(child => {
+          if (child.isMesh && child.geometry) {
+            child.material = createHighPolyMaterial();
+            child.renderOrder = 0;
+            highPolyMeshes.push(child);
+          }
+        });
+        scene.add(currentModel);
+        restoreTopology(embeddedProjectData.topology);
+        currentModel.updateMatrixWorld(true);
+        pointsGroup.updateMatrixWorld(true);
+        edgesGroup.updateMatrixWorld(true);
+        facesGroup.updateMatrixWorld(true);
+        faces.forEach(updateFaceOrientationColor);
+    renderer.render(scene, camera);
+
+        disposeObjectTree(object);
+      } else {
+        const meshes = [];
+        object.traverse(child => {
+          if (child.isMesh && child.geometry) meshes.push(child);
+        });
+        if (!meshes.length) throw new Error('В файле нет полигональной геометрии.');
+
+        if (currentModel) {
+          scene.remove(currentModel);
+          disposeObjectTree(currentModel);
+        }
+        clearTopologyObjects();
+        highPolyMeshes = [];
+        object.traverse(child => {
+          if (child.isMesh && child.geometry) {
+            child.material = createHighPolyMaterial();
+            child.renderOrder = 0;
+            highPolyMeshes.push(child);
+          }
+        });
+        const box = new THREE.Box3().setFromObject(object);
+        const center = box.getCenter(new THREE.Vector3());
+        object.position.sub(center);
+        scene.add(object);
+        currentModel = object;
+        const size = box.getSize(new THREE.Vector3()).length();
+        camera.position.set(0, size * 0.3, size * 1.3);
+        controls.target.set(0, 0, 0);
+        controls.update();
+      }
+    } catch (error) {
+      console.error(error);
+      alert('Ошибка загрузки модели: ' + (error?.message || error));
+    } finally {
+      event.target.value = '';
+    }
   });
 
   function isPointToolEvent(event) {
@@ -688,11 +1325,241 @@
     return false;
   }
 
-  // ===== Pointer обработчики =====
+
+  // Knife: один штрих разрезает одну существующую грань по двум её сторонам.
+  // Топология остаётся редактируемой: создаются две новые грани и новый разрез.
+  function knifeScreenPoint(clientX, clientY) {
+    const rect = renderer.domElement.getBoundingClientRect();
+    return { x: clientX - rect.left, y: clientY - rect.top };
+  }
+
+  function cross2(ax, ay, bx, by) { return ax * by - ay * bx; }
+
+  // Пересечение бесконечной линии ножа с ребром полигона.
+  // В Blender штрих может начинаться и заканчиваться внутри грани:
+  // поэтому продолжаем линию до границ выбранного полигона.
+  function knifeLineEdgeIntersection(start, end, c, d) {
+    const rx = end.x - start.x, ry = end.y - start.y;
+    const sx = d.x - c.x, sy = d.y - c.y;
+    const denom = cross2(rx, ry, sx, sy);
+    if (Math.abs(denom) < 1e-7) return null;
+    const qx = c.x - start.x, qy = c.y - start.y;
+    const lineT = cross2(qx, qy, sx, sy) / denom;
+    const edgeU = cross2(qx, qy, rx, ry) / denom;
+    if (edgeU < -0.001 || edgeU > 1.001) return null;
+    return {
+      t: lineT,
+      u: Math.max(0, Math.min(1, edgeU))
+    };
+  }
+
+  function removeEdgeObject(edge) {
+    edgesGroup.remove(edge.line);
+    edge.line.geometry.dispose();
+    edge.line.material.dispose();
+    const i = edges.indexOf(edge);
+    if (i >= 0) edges.splice(i, 1);
+  }
+
+  function removeFaceObject(face) {
+    facesGroup.remove(face.mesh);
+    face.mesh.geometry.dispose();
+    face.mesh.material.dispose();
+    const i = faces.indexOf(face);
+    if (i >= 0) faces.splice(i, 1);
+  }
+
+  function splitEdgeForKnife(a, b, newPoint) {
+    const edge = edges.find(e =>
+      (e.a === a && e.b === b) || (e.a === b && e.b === a)
+    );
+    if (edge) removeEdgeObject(edge);
+    createEdgeIfNeeded(a, newPoint);
+    createEdgeIfNeeded(newPoint, b);
+  }
+
+  function cutFaceWithKnife(face, start, end) {
+    if (!face || !faces.includes(face)) return false;
+    const polygon = face.points;
+    const projected = polygon.map(p => worldToScreen(p.position));
+    if (projected.some(p => !p)) return false;
+
+    const hits = [];
+    for (let i = 0; i < polygon.length; i++) {
+      const a = projected[i];
+      const b = projected[(i + 1) % polygon.length];
+      const hit = knifeLineEdgeIntersection(start, end, a, b);
+      if (hit) {
+        // Игнорируем касания в самой вершине: иначе одна вершина
+        // может быть засчитана как два пересечения соседних рёбер.
+        if (hit.u < 0.012 || hit.u > 0.988) continue;
+        if (!hits.some(h => Math.abs(h.t - hit.t) < 0.01)) {
+          hits.push({ edgeIndex: i, t: hit.t, u: hit.u });
+        }
+      }
+    }
+    hits.sort((a, b) => a.t - b.t);
+    if (hits.length < 2) {
+      alert('Нож: проведи штрих через выбранный полигон. Линия будет продолжена до его границ.');
+      return false;
+    }
+    // Для выпуклого квада достаточно двух крайних пересечений.
+    // Это также устойчивее, если штрих слегка задел вершину.
+    const cutHits = [hits[0], hits[hits.length - 1]];
+    if (cutHits[0].edgeIndex === cutHits[1].edgeIndex &&
+        Math.abs(cutHits[0].u - cutHits[1].u) < 0.02) {
+      alert('Линия слишком короткая или почти касается одного ребра.');
+      return false;
+    }
+
+    const makeCutPoint = hit => {
+      const a = polygon[hit.edgeIndex];
+      const b = polygon[(hit.edgeIndex + 1) % polygon.length];
+      const pos = a.position.clone().lerp(b.position, hit.u);
+      const snapped = snapWorldToHighPoly(pos);
+      return { point: createPointObject(snapped.pos), edgeA: a, edgeB: b };
+    };
+
+    pushUndoSnapshot();
+    const cutA = makeCutPoint(cutHits[0]);
+    const cutB = makeCutPoint(cutHits[1]);
+    splitEdgeForKnife(cutA.edgeA, cutA.edgeB, cutA.point);
+    splitEdgeForKnife(cutB.edgeA, cutB.edgeB, cutB.point);
+
+    // Разворачиваем границу полигона, вставляя точки реза после соответствующих рёбер.
+    const boundary = [];
+    for (let i = 0; i < polygon.length; i++) {
+      boundary.push(polygon[i]);
+      if (i === cutHits[0].edgeIndex) boundary.push(cutA.point);
+      if (i === cutHits[1].edgeIndex) boundary.push(cutB.point);
+    }
+
+    const ia = boundary.indexOf(cutA.point);
+    const ib = boundary.indexOf(cutB.point);
+    if (ia < 0 || ib < 0 || ia === ib) return false;
+
+    const walk = (from, to, step) => {
+      const result = [boundary[from]];
+      let i = from;
+      while (i !== to) {
+        i = (i + step + boundary.length) % boundary.length;
+        result.push(boundary[i]);
+        if (result.length > boundary.length + 1) break;
+      }
+      return result;
+    };
+
+    const side1 = walk(ia, ib, 1);
+    const side2 = walk(ib, ia, 1);
+    if (side1.length < 3 || side2.length < 3) return false;
+
+    removeFaceObject(face);
+    createFaceObject(side1);
+    createFaceObject(side2);
+    createEdgeIfNeeded(cutA.point, cutB.point);
+    clearSelection();
+    updateInfo();
+    return true;
+  }
+
+  function clearKnifePreview() {
+    if (knifePreviewLine) {
+      previewGroup.remove(knifePreviewLine);
+      knifePreviewLine.geometry.dispose();
+      knifePreviewLine.material.dispose();
+      knifePreviewLine = null;
+    }
+  }
+
+  function updateKnifePreview(start, end) {
+    clearKnifePreview();
+    const rect = renderer.domElement.getBoundingClientRect();
+    const toNdc = p => new THREE.Vector2(
+      (p.x / rect.width) * 2 - 1,
+      -(p.y / rect.height) * 2 + 1
+    );
+    const a = toNdc(start), b = toNdc(end);
+    const va = new THREE.Vector3(a.x, a.y, 0.5).unproject(camera);
+    const vb = new THREE.Vector3(b.x, b.y, 0.5).unproject(camera);
+    const direction = camera.getWorldDirection(new THREE.Vector3());
+    const distance = camera.position.distanceTo(controls.target);
+    const pa = camera.position.clone().add(va.sub(camera.position).normalize().multiplyScalar(distance));
+    const pb = camera.position.clone().add(vb.sub(camera.position).normalize().multiplyScalar(distance));
+    knifePreviewLine = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints([pa, pb]),
+      new THREE.LineBasicMaterial({ color: 0xffb347, depthTest: false })
+    );
+    knifePreviewLine.renderOrder = 20;
+    previewGroup.add(knifePreviewLine);
+  }
+
+  document.getElementById('knifeBtn').addEventListener('click', () => {
+    knifeMode = !knifeMode;
+    document.getElementById('knifeBtn').classList.toggle('active', knifeMode);
+    document.getElementById('knifeBtn').textContent = knifeMode ? 'Нож: ВКЛ' : 'Нож: выкл';
+    if (!knifeMode) {
+      knifeGesture = null;
+      clearKnifePreview();
+      controls.enabled = true;
+    }
+  });
+
   renderer.domElement.addEventListener('pointerdown', event => {
+    if (knifeMode && (event.pointerType === 'pen' || event.pointerType === 'mouse')) {
+      if (event.pointerType === 'mouse' && (event.button !== 0 || event.altKey)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setMouseFromEvent(event);
+      const faceHits = raycaster.intersectObjects(faces.map(face => face.mesh), false);
+      if (!faceHits.length) return;
+
+      const nearestFaceHit = faceHits[0];
+      // If the source high-poly surface is closer to the camera than this
+      // retopo face, the face is on the far side / occluded: do not cut it.
+      const highHits = highPolyMeshes.length
+        ? raycaster.intersectObjects(highPolyMeshes, true)
+        : [];
+      if (highHits.length) {
+        const scale = currentModel
+          ? Math.max(new THREE.Box3().setFromObject(currentModel).getSize(new THREE.Vector3()).length(), 1)
+          : 1;
+        const visibilityTolerance = scale * 0.0015;
+        if (highHits[0].distance < nearestFaceHit.distance - visibilityTolerance) return;
+      }
+
+      const face = faces.find(f => f.mesh === nearestFaceHit.object);
+      if (!face) return;
+      const start = knifeScreenPoint(event.clientX, event.clientY);
+      knifeGesture = { pointerId: event.pointerId, face, start, end: start };
+      controls.enabled = false;
+      try { renderer.domElement.setPointerCapture(event.pointerId); } catch (_) {}
+      return;
+    }
+
+    if (ringLoopMode && (event.pointerType === 'pen' || event.pointerType === 'mouse')) {
+      if (event.pointerType === 'mouse' && (event.button !== 0 || event.altKey)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      controls.enabled = false;
+      const surfacePoint = getSurfacePointFromEvent(event);
+      if (!surfacePoint) {
+        controls.enabled = true;
+        alert('Начинай штрих на поверхности модели.');
+        return;
+      }
+      ringGesture = {
+        pointerId: event.pointerId,
+        first: surfacePoint.clone(),
+        last: surfacePoint.clone()
+      };
+      try { renderer.domElement.setPointerCapture(event.pointerId); } catch (_) {}
+      return;
+    }
+
     if (event.pointerType === 'touch') {
       dragPoint = null;
       extrudeState = null;
+      ringGesture = null;
       dragPointerId = null;
       dragPointerType = null;
       dragStarted = false;
@@ -709,6 +1576,12 @@
 
     event.preventDefault();
     event.stopPropagation();
+
+    dragPoint = null;
+    extrudeState = null;
+    dragPointerId = null;
+    dragPointerType = null;
+    dragStarted = false;
     controls.enabled = false;
 
     setMouseFromEvent(event);
@@ -718,7 +1591,6 @@
     const isMultiSelect = event.shiftKey || multiSelectMode;
     const pointHits = raycaster.intersectObjects(points.map(point => point.mesh));
 
-    // 1. Клик по существующей точке
     if (pointHits.length > 0) {
       const clickedPoint = points.find(point => point.mesh === pointHits[0].object);
 
@@ -764,7 +1636,6 @@
       return;
     }
 
-    // 2. Захват ребра для вытягивания квада
     if (!isMultiSelect && extrudeEdgeEnabled) {
       const hitEdge = findClosestEdgeAtScreen(event.clientX, event.clientY);
       if (hitEdge) {
@@ -777,7 +1648,10 @@
         dragPlane.setFromNormalAndCoplanarPoint(cameraDirection, midpoint);
 
         const startHit = new THREE.Vector3();
-        raycaster.ray.intersectPlane(dragPlane, startHit);
+        if (!raycaster.ray.intersectPlane(dragPlane, startHit)) {
+          controls.enabled = true;
+          return;
+        }
 
         extrudeState = {
           edge: hitEdge,
@@ -796,7 +1670,6 @@
       }
     }
 
-    // 3. Постановка новой точки на хайполи-модели
     dragPoint = null;
     extrudeState = null;
     dragPointerId = null;
@@ -814,6 +1687,21 @@
   }, { capture: true });
 
   renderer.domElement.addEventListener('pointermove', event => {
+    if (knifeGesture && event.pointerId === knifeGesture.pointerId) {
+      knifeGesture.end = knifeScreenPoint(event.clientX, event.clientY);
+      updateKnifePreview(knifeGesture.start, knifeGesture.end);
+      return;
+    }
+    if (ringGesture && event.pointerId === ringGesture.pointerId) {
+      const surfacePoint = getSurfacePointFromEvent(event);
+      if (surfacePoint) {
+        ringGesture.last.copy(surfacePoint);
+        updateRingPreview(ringGesture.first, ringGesture.last,
+          ringLoopStage === 0 ? 0xffc857 : 0x55d8ff);
+      }
+      return;
+    }
+
     if (event.pointerId !== dragPointerId) return;
     if (dragPointerType === 'mouse' && !(event.buttons & 1)) return;
 
@@ -829,7 +1717,6 @@
     const hit = new THREE.Vector3();
     if (!raycaster.ray.intersectPlane(dragPlane, hit)) return;
 
-    // Режим вытягивания ребра
     if (extrudeState) {
       extrudeState.delta.subVectors(hit, extrudeState.startHit);
 
@@ -866,11 +1753,15 @@
       return;
     }
 
-    // Режим перетаскивания точки
     if (!dragPoint) return;
-    const newPosition = hit.add(dragOffset);
+
+    const surfaceHits = raycaster.intersectObjects(highPolyMeshes, true);
+    if (surfaceHits.length === 0) {
+      return;
+    }
+
+    const newPosition = surfaceHits[0].point.clone();
     dragPoint.position.copy(newPosition);
-    dragPoint.mesh.position.copy(newPosition);
     updateConnectedGeometry(dragPoint);
 
     if (autoWeldEnabled) {
@@ -879,7 +1770,6 @@
 
       if (candidate) {
         dragPoint.position.copy(candidate.position);
-        dragPoint.mesh.position.copy(candidate.position);
         updateConnectedGeometry(dragPoint);
       }
     } else {
@@ -888,12 +1778,35 @@
   });
 
   function finishPointerGesture(event) {
+    if (knifeGesture && event?.pointerId === knifeGesture.pointerId) {
+      const gesture = knifeGesture;
+      knifeGesture = null;
+      controls.enabled = true;
+      clearKnifePreview();
+      if (event.type === 'pointerup') {
+        const end = knifeScreenPoint(event.clientX, event.clientY);
+        if (Math.hypot(end.x - gesture.start.x, end.y - gesture.start.y) > 8) {
+          cutFaceWithKnife(gesture.face, gesture.start, end);
+        }
+      }
+      return;
+    }
+
+    if (ringGesture && event?.pointerId === ringGesture.pointerId) {
+      if (event.type === 'pointerup') finishRingStroke(event);
+      else {
+        ringGesture = null;
+        controls.enabled = true;
+        clearRingPreview();
+      }
+      return;
+    }
+
     if (event && dragPointerId !== null && event.pointerId !== dragPointerId) return;
 
     const capturedPointerId = dragPointerId;
     const isCommit = event?.type === 'pointerup' && dragStarted;
 
-    // Фиксация вытягивания ребра
     if (extrudeState) {
       const state = extrudeState;
       extrudeState = null;
@@ -924,7 +1837,7 @@
         if (ptA !== state.a && ptB !== state.b && ptA !== ptB) {
           const quadPts = orientPointsForView(
             [state.a, state.b, ptB, ptA],
-            state.refNormal
+            state.refNormal || snappedA.normal || snappedB.normal
           );
           createFaceObject(quadPts);
 
@@ -943,8 +1856,16 @@
       return;
     }
 
-    // Фиксация перетаскивания точки
-    if (!dragPoint) return;
+    if (!dragPoint) {
+      dragPointerId = null;
+      dragPointerType = null;
+      dragStarted = false;
+      controls.enabled = true;
+      setWeldHighlights([]);
+      clearExtrudePreview();
+      updateInfo();
+      return;
+    }
 
     const sourcePoint = dragPoint;
     const targetPoint = weldTargets[0] || null;
@@ -978,7 +1899,6 @@
   renderer.domElement.addEventListener('lostpointercapture', finishPointerGesture);
   renderer.domElement.addEventListener('contextmenu', event => event.preventDefault());
 
-  // ===== Удаление точек =====
   function deleteSelectedPoints() {
     if (selectedPoints.length === 0) return;
     pushUndoSnapshot();
@@ -1037,6 +1957,7 @@
 
   function updateActionButtons() {
     const faceBtn = document.getElementById('faceBtn');
+    const flipBtn = document.getElementById('flipBtn');
     const deleteBtn = document.getElementById('deleteBtn');
 
     faceBtn.style.display =
@@ -1044,11 +1965,29 @@
         ? 'inline-block'
         : 'none';
 
+    const hasSelectedFace = selectedPoints.length >= 2 && faces.some(face =>
+      face.points.filter(p => selectedPoints.includes(p)).length >= 2
+    );
+    flipBtn.style.display = hasSelectedFace ? 'inline-block' : 'none';
+
     deleteBtn.style.display =
       selectedPoints.length > 0 ? 'inline-block' : 'none';
   }
 
-  // ===== Создание грани =====
+  document.getElementById('flipBtn').addEventListener('click', () => {
+    const matching = faces.filter(face =>
+      face.points.filter(p => selectedPoints.includes(p)).length >= 2
+    );
+    if (matching.length === 0) return;
+    pushUndoSnapshot();
+    for (const face of matching) {
+      face.points.reverse();
+      rebuildFaceGeometry(face);
+      updateFaceOrientationColor(face);
+    }
+    updateInfo();
+  });
+
   document.getElementById('faceBtn').addEventListener('click', () => {
     if (selectedPoints.length !== 3 && selectedPoints.length !== 4) return;
     pushUndoSnapshot();
@@ -1080,16 +2019,260 @@
       geometry,
       new THREE.LineBasicMaterial({ color: 0x00ff88 })
     );
+    line.renderOrder = 2;
     edgesGroup.add(line);
     edges.push({ a: pointA, b: pointB, line });
   }
+
+  // Находим треугольники HIGH_POLY вместе с мировыми нормалями
+  function buildHighPolyTrianglesWithNormals() {
+    const triangles = [];
+    const a = new THREE.Vector3();
+    const b = new THREE.Vector3();
+    const c = new THREE.Vector3();
+    const ab = new THREE.Vector3();
+    const ac = new THREE.Vector3();
+
+    for (const mesh of highPolyMeshes) {
+      if (!mesh.geometry) continue;
+      mesh.updateWorldMatrix(true, false);
+
+      const geometry = mesh.geometry;
+      const position = geometry.getAttribute('position');
+      if (!position) continue;
+      const index = geometry.index;
+      const count = index ? index.count : position.count;
+      const drawStart = geometry.drawRange?.start ?? 0;
+      const drawCount = Number.isFinite(geometry.drawRange?.count)
+        ? geometry.drawRange.count : count;
+      const end = Math.min(count, drawStart + drawCount);
+
+      for (let i = drawStart; i + 2 < end; i += 3) {
+        const ia = index ? index.getX(i) : i;
+        const ib = index ? index.getX(i + 1) : i + 1;
+        const ic = index ? index.getX(i + 2) : i + 2;
+        a.fromBufferAttribute(position, ia).applyMatrix4(mesh.matrixWorld);
+        b.fromBufferAttribute(position, ib).applyMatrix4(mesh.matrixWorld);
+        c.fromBufferAttribute(position, ic).applyMatrix4(mesh.matrixWorld);
+
+        ab.subVectors(b, a);
+        ac.subVectors(c, a);
+        const n = ab.cross(ac);
+        if (n.lengthSq() < 1e-12) continue;
+        n.normalize();
+
+        triangles.push({
+          tri: new THREE.Triangle(a.clone(), b.clone(), c.clone()),
+          normal: n
+        });
+      }
+    }
+    return triangles;
+  }
+
+  // Согласованная ориентация граней по нормалям хайполи
+  // (чтобы не было вывернутых квадов при запекании)
+  function orientFacesToHighPoly(trisWithNormals) {
+    if (!faces.length || !trisWithNormals.length) return 0;
+    const center = new THREE.Vector3();
+    const normal = new THREE.Vector3();
+    const closest = new THREE.Vector3();
+    let flippedCount = 0;
+
+    for (const face of faces) {
+      const pts = face.points;
+      if (pts.length < 3) continue;
+      center.set(0, 0, 0);
+      for (const p of pts) center.add(p.position);
+      center.divideScalar(pts.length);
+
+      const e1 = new THREE.Vector3().subVectors(pts[1].position, pts[0].position);
+      const e2 = new THREE.Vector3().subVectors(pts[2].position, pts[0].position);
+      normal.crossVectors(e1, e2);
+      if (normal.lengthSq() < 1e-10) continue;
+      normal.normalize();
+
+      let bestDistSq = Infinity;
+      let bestNormal = null;
+      for (const item of trisWithNormals) {
+        item.tri.closestPointToPoint(center, closest);
+        const dSq = closest.distanceToSquared(center);
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          bestNormal = item.normal;
+        }
+      }
+      if (bestNormal && normal.dot(bestNormal) < 0) {
+        face.points.reverse();
+        rebuildFaceGeometry(face);
+        flippedCount++;
+      }
+    }
+    return flippedCount;
+  }
+
+  function projectAllTopologyToSurface() {
+    if (!highPolyMeshes.length) {
+      alert('Сначала загрузи исходную хайполи-модель.');
+      return;
+    }
+    if (!points.length) {
+      alert('Пока нет вершин ретопологии для проекции.');
+      return;
+    }
+
+    const button = document.getElementById('projectAllBtn');
+    button.disabled = true;
+    const oldLabel = button.textContent;
+    button.textContent = 'Прижимаю…';
+
+    requestAnimationFrame(() => {
+      try {
+        const trisWithNormals = buildHighPolyTrianglesWithNormals();
+        if (!trisWithNormals.length) throw new Error('Не удалось получить треугольники хайполи.');
+
+        pushUndoSnapshot();
+
+        const candidate = new THREE.Vector3();
+        const closest = new THREE.Vector3();
+        let moved = 0;
+
+        for (const point of points) {
+          let bestDistanceSq = Infinity;
+          for (const item of trisWithNormals) {
+            item.tri.closestPointToPoint(point.position, candidate);
+            const distanceSq = candidate.distanceToSquared(point.position);
+            if (distanceSq < bestDistanceSq) {
+              bestDistanceSq = distanceSq;
+              closest.copy(candidate);
+            }
+          }
+          if (Number.isFinite(bestDistanceSq)) {
+            if (point.position.distanceToSquared(closest) > 1e-12) moved++;
+            point.position.copy(closest);
+          }
+        }
+
+        for (const point of points) updateConnectedGeometry(point);
+        const flipped = orientFacesToHighPoly(trisWithNormals);
+
+        setWeldHighlights([]);
+        clearSelection();
+        updateInfo();
+        console.info(`Проекция завершена: ${points.length} вершин, перемещено ${moved}, выровнено граней ${flipped}.`);
+        alert(`Готово! Проецировано вершин: ${points.length}. Перемещено: ${moved}. Развёрнуто по нормалям: ${flipped}.`);
+      } catch (error) {
+        console.error('Project All error:', error);
+        alert('Ошибка проекции: ' + (error?.message || error));
+      } finally {
+        button.disabled = false;
+        button.textContent = oldLabel;
+      }
+    });
+  }
+
+  document.getElementById('projectAllBtn')
+    .addEventListener('click', projectAllTopologyToSurface);
+
+// Обволакивание: вершины двигаются наружу, пока плоские грани не перестанут тонуть
+function wrapSolve(P, F, tris, opts = {}) {
+  const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]], dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  const add=(a,b,k=1)=>[a[0]+b[0]*k,a[1]+b[1]*k,a[2]+b[2]*k];
+  const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+  const unit=a=>{const l=Math.hypot(...a)||1;return [a[0]/l,a[1]/l,a[2]/l];};
+  const T=tris.map(([a,b,c])=>{const m=[(a[0]+b[0]+c[0])/3,(a[1]+b[1]+c[1])/3,(a[2]+b[2]+c[2])/3];
+    return {a,b,c,m,r:Math.max(...[a,b,c].map(v=>Math.hypot(...sub(v,m)))),n:unit(cross(sub(b,a),sub(c,a)))};});
+  function onTri(p,{a,b,c}){const ab=sub(b,a),ac=sub(c,a),ap=sub(p,a),d1=dot(ab,ap),d2=dot(ac,ap);
+    if(d1<=0&&d2<=0)return a;const bp=sub(p,b),d3=dot(ab,bp),d4=dot(ac,bp);if(d3>=0&&d4<=d3)return b;
+    const vc=d1*d4-d3*d2;if(vc<=0&&d1>=0&&d3<=0)return add(a,ab,d1/(d1-d3));
+    const cp=sub(p,c),d5=dot(ab,cp),d6=dot(ac,cp);if(d6>=0&&d5<=d6)return c;
+    const vb=d5*d2-d1*d6;if(vb<=0&&d2>=0&&d6<=0)return add(a,ac,d2/(d2-d6));
+    const va=d3*d6-d5*d4;if(va<=0&&d4-d3>=0&&d5-d6>=0)return add(b,sub(c,b),(d4-d3)/((d4-d3)+(d5-d6)));
+    const k=1/(va+vb+vc);return add(add(a,ab,vb*k),ac,vc*k);}
+  // Дерево коробок (BVH), чтобы не перебирать все треугольники хайполи
+  function build(list){const lo=[1e9,1e9,1e9],hi=[-1e9,-1e9,-1e9];
+    for(const t of list)for(const v of [t.a,t.b,t.c])for(let k=0;k<3;k++){lo[k]=Math.min(lo[k],v[k]);hi[k]=Math.max(hi[k],v[k]);}
+    if(list.length<=8)return {lo,hi,list};
+    const e=sub(hi,lo),k=e.indexOf(Math.max(...e));list.sort((x,y)=>x.m[k]-y.m[k]);const h=list.length>>1;
+    return {lo,hi,l:build(list.slice(0,h)),r:build(list.slice(h))};}
+  const root=build(T.slice());
+  const boxD=(p,n)=>{let d=0;for(let k=0;k<3;k++){const x=Math.max(n.lo[k]-p[k],0,p[k]-n.hi[k]);d+=x*x;}return d;};
+  function closest(p){let best=Infinity,q,n;(function visit(node){if(boxD(p,node)>=best)return;
+      if(node.list){for(const t of node.list){const c=onTri(p,t),w=sub(p,c),d=dot(w,w);if(d<best){best=d;q=c;n=t.n;}}return;}
+      const near=boxD(p,node.l)<boxD(p,node.r);visit(near?node.l:node.r);visit(near?node.r:node.l);})(root);
+    return {q,n,d:Math.sqrt(best)};}
+  const base=P.map(p=>closest(p)), dir=base.map(h=>h.n.slice()), size=P.map(()=>0), count=P.map(()=>0);
+  for(const f of F)f.forEach((i,k)=>{const j=f[(k+1)%f.length],l=Math.hypot(...sub(base[i].q,base[j].q));
+    for(const v of [i,j]){size[v]+=l;count[v]++;}});
+  for(const f of F){const q=f.map(i=>base[i].q),n=unit(cross(sub(q[2],q[0]),sub(q[f.length-1],q[1])));
+    for(const i of f){const s=dot(n,base[i].n)<0?-1:1;dir[i]=add(dir[i],n,s);}}
+  const D=dir.map(unit), h=P.map(()=>0), pos=()=>base.map((b,i)=>add(b.q,D[i],h[i]));
+  const N=4;
+  const allCoords = T.flatMap(t => [t.a, t.b, t.c]);
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const v of allCoords) for (let k=0;k<3;k++) {
+    lo[k] = Math.min(lo[k], v[k]); hi[k] = Math.max(hi[k], v[k]);
+  }
+  const modelDiagonal = Math.hypot(hi[0]-lo[0], hi[1]-lo[1], hi[2]-lo[2]) || 1;
+  // Tiny clearance only: enough to avoid z-fighting, not a visible shell.
+  const eps = opts.eps ?? Math.max(modelDiagonal * 0.00035, 0.00015);
+  const maxOffsetRatio = opts.maxOffsetRatio ?? 0.035;
+  const stepFactor = opts.stepFactor ?? 0.22;
+  function measure(V,need){let inside=0,total=0,worst=0;
+    for(const f of F){const parts=f.length===4?[[f[0],f[1],f[2]],[f[0],f[2],f[3]]]:[f];
+      for(const t of parts)for(let u=0;u<=N;u++)for(let v=0;u+v<=N;v++){
+        const w=[u/N,v/N,(N-u-v)/N];if(w.includes(1))continue;
+        const s=[0,1,2].map(k=>w[0]*V[t[0]][k]+w[1]*V[t[1]][k]+w[2]*V[t[2]][k]);
+        const hit=closest(s), edge=(size[t[0]]/count[t[0]]);if(hit.d>edge*0.6)continue;
+        const d=dot(sub(s,hit.q),hit.n);total++;if(d<-0.001){inside++;worst=Math.max(worst,-d);}
+        if(need&&d<eps)t.forEach((i,k)=>{if(w[k]>=0.2)need[i]=Math.max(need[i],eps-d);});}}
+    return {inside,total,worst};}
+  const before=measure(pos());
+  for(let it=0;it<(opts.iterations??5);it++){const need=P.map(()=>0);measure(pos(),need);
+    for(let i=0;i<P.length;i++)if(count[i]) {
+      const localEdge = size[i] / count[i];
+      const maxOffset = Math.max(eps * 1.5, localEdge * maxOffsetRatio);
+      h[i] = Math.min(h[i] + need[i] * stepFactor, maxOffset);
+    }}
+  const out=pos();return {positions:out,before,after:measure(out),maxOffset:Math.max(...h)};
+}
+
+  function wrapAroundHighPoly(event) {
+    if (!highPolyMeshes.length || !faces.length) {
+      alert('Нужны загруженная хайполи и хотя бы одна грань.');
+      return;
+    }
+    const button = event.currentTarget;
+    button.disabled = true;
+    button.textContent = 'Обволакиваю…';
+    setTimeout(() => {
+      try {
+        const tris = buildHighPolyTrianglesWithNormals();
+        const toArr = tris.map(t => [t.tri.a.toArray(), t.tri.b.toArray(), t.tri.c.toArray()]);
+        const index = new Map(points.map((p, i) => [p, i]));
+        const result = wrapSolve(points.map(p => p.position.toArray()),
+          faces.map(f => f.points.map(p => index.get(p))), toArr, { iterations: 5, maxOffsetRatio: 0.035, stepFactor: 0.22 });
+        pushUndoSnapshot();
+        points.forEach((p, i) => p.position.fromArray(result.positions[i]));
+        for (const p of points) updateConnectedGeometry(p);
+        orientFacesToHighPoly(tris);
+        const pct = r => r.total ? Math.round(100 * r.inside / r.total) : 0;
+        alert(`Готово. Под поверхностью было ${pct(result.before)}%, стало ${pct(result.after)}%. Максимальное смещение наружу: ${result.maxOffset.toFixed(4)} единиц.`);
+      } catch (error) {
+        alert('Ошибка: ' + (error?.message || error));
+      } finally {
+        button.disabled = false;
+        button.textContent = 'Обволочь хайполи';
+      }
+    }, 50);
+  }
+  document.getElementById('wrapBtn').addEventListener('click', wrapAroundHighPoly);
 
   function updateInfo() {
     document.getElementById('info').textContent =
       `Точек: ${points.length} | Рёбер: ${edges.length} | Граней: ${faces.length}`;
   }
 
-  // ===== Экспорт OBJ =====
   async function copyOBJ(text) {
     try {
       await navigator.clipboard.writeText(text);
@@ -1219,6 +2402,313 @@
   document.getElementById('exportBtn').addEventListener('click', exportTopologyOBJ);
   document.getElementById('copyBtn').addEventListener('click', exportTopologyOBJ);
 
+
+  // ===== Сохранение и восстановление полной рабочей сессии в GLB =====
+  const projectInput = document.getElementById('projectInput');
+  const saveProjectBtn = document.getElementById('saveProjectBtn');
+
+  function getProjectTopologyData() {
+    const pointIndex = new Map(points.map((p, i) => [p, i]));
+    return {
+      points: points.map(p => ({
+        id: p.id,
+        position: [p.position.x, p.position.y, p.position.z]
+      })),
+      edges: edges.map(e => [pointIndex.get(e.a), pointIndex.get(e.b)])
+        .filter(e => e.every(Number.isInteger)),
+      faces: faces.map(f => f.points.map(p => pointIndex.get(p)))
+        .filter(f => f.every(Number.isInteger)),
+      nextPointId,
+      modes: {
+        modelSolidMode,
+        multiSelectMode,
+        autoWeldEnabled,
+        extrudeEdgeEnabled
+      },
+      camera: {
+        position: camera.position.toArray(),
+        quaternion: camera.quaternion.toArray(),
+        target: controls.target.toArray(),
+        zoom: camera.zoom
+      }
+    };
+  }
+
+  function disposeObjectTree(root) {
+    root.traverse(child => {
+      if (!child.isMesh && !child.isLine) return;
+      child.geometry?.dispose();
+      if (Array.isArray(child.material)) child.material.forEach(m => m?.dispose());
+      else child.material?.dispose();
+    });
+  }
+
+  async function saveProjectGLB() {
+    if (!currentModel) {
+      alert('Сначала загрузи хайполи-модель.');
+      return;
+    }
+
+    const exportRoot = new THREE.Group();
+    exportRoot.name = 'RETOP_PROJECT';
+    const highCopy = currentModel.clone(true);
+    highCopy.name = 'HIGH_POLY';
+    highCopy.traverse(child => {
+      if (child.isMesh) {
+        child.geometry = child.geometry.clone();
+        child.material = Array.isArray(child.material)
+          ? child.material.map(() => new THREE.MeshStandardMaterial({
+              color: 0x9b3d86, roughness: 0.82
+            }))
+          : new THREE.MeshStandardMaterial({ color: 0x9b3d86, roughness: 0.82 });
+      }
+    });
+    exportRoot.add(highCopy);
+
+    const topologyData = getProjectTopologyData();
+
+    const lowPositions = [];
+    const lowIndices = [];
+    topologyData.points.forEach(point => lowPositions.push(...point.position));
+    for (const face of topologyData.faces) {
+      if ((face.length === 3 || face.length === 4) &&
+          face.every(i => Number.isInteger(i) && i >= 0 && i < topologyData.points.length)) {
+        lowIndices.push(face[0], face[1], face[2]);
+        if (face.length === 4) lowIndices.push(face[0], face[2], face[3]);
+      }
+    }
+    if (lowIndices.length) {
+      const lowGeometry = new THREE.BufferGeometry();
+      lowGeometry.setAttribute('position', new THREE.Float32BufferAttribute(lowPositions, 3));
+      lowGeometry.setIndex(lowIndices);
+      lowGeometry.computeVertexNormals();
+      const lowMesh = new THREE.Mesh(
+        lowGeometry,
+        new THREE.MeshStandardMaterial({
+          color: 0x00d995,
+          transparent: true,
+          opacity: 0.58,
+          side: THREE.DoubleSide,
+          depthWrite: false
+        })
+      );
+      lowMesh.name = 'LOW_POLY';
+      lowMesh.renderOrder = 1;
+      exportRoot.add(lowMesh);
+    }
+
+    exportRoot.userData.retopProject = {
+      format: 'retop-session',
+      version: 2,
+      topology: topologyData
+    };
+
+    const exporter = new GLTFExporter();
+    try {
+      const result = await exporter.parseAsync(exportRoot, {
+        binary: true,
+        onlyVisible: false,
+        trs: false,
+        includeCustomExtensions: true
+      });
+      const blob = new Blob([result], { type: 'model/gltf-binary' });
+      const file = new File([blob], 'retop_project.glb', {
+        type: 'model/gltf-binary',
+        lastModified: Date.now()
+      });
+
+      if (navigator.share && navigator.canShare?.({ files: [file] })) {
+        try {
+          await navigator.share({ files: [file], title: 'Retopology project' });
+          return;
+        } catch (err) {
+          if (err?.name === 'AbortError') return;
+          console.warn('Share failed, using download:', err);
+        }
+      }
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'retop_project.glb';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    } catch (error) {
+      console.error('GLB save failed:', error);
+      alert('Не удалось сохранить GLB: ' + (error?.message || error));
+    } finally {
+      disposeObjectTree(exportRoot);
+    }
+  }
+
+  function restoreTopology(data) {
+    if (!data || !Array.isArray(data.points) ||
+        !Array.isArray(data.edges) || !Array.isArray(data.faces)) {
+      throw new Error('В проекте отсутствуют данные ретопологии.');
+    }
+
+    const validPoints = data.points.every(item =>
+      item && Array.isArray(item.position) && item.position.length === 3 &&
+      item.position.every(Number.isFinite) && Number.isFinite(item.id)
+    );
+    if (!validPoints) throw new Error('В проекте повреждены координаты вершин.');
+
+    const pointCount = data.points.length;
+    const validEdges = data.edges.filter(pair =>
+      Array.isArray(pair) && pair.length === 2 &&
+      pair.every(i => Number.isInteger(i) && i >= 0 && i < pointCount) &&
+      pair[0] !== pair[1]
+    );
+    const validFaces = data.faces.filter(ids =>
+      Array.isArray(ids) && (ids.length === 3 || ids.length === 4) &&
+      ids.every(i => Number.isInteger(i) && i >= 0 && i < pointCount) &&
+      new Set(ids).size === ids.length
+    );
+
+    clearTopologyObjects();
+    clearExtrudePreview();
+    undoStack.length = 0;
+
+    pointsGroup.visible = true;
+    edgesGroup.visible = true;
+    facesGroup.visible = true;
+
+    const restored = data.points.map(item =>
+      createPointObject(
+        new THREE.Vector3(item.position[0], item.position[1], item.position[2]),
+        item.id
+      )
+    );
+
+    for (const pair of validEdges) {
+      createEdgeIfNeeded(restored[pair[0]], restored[pair[1]]);
+    }
+    for (const ids of validFaces) {
+      createFaceObject(ids.map(i => restored[i]));
+    }
+
+    const maxId = restored.reduce((m, p) => Math.max(m, p.id), -1);
+    nextPointId = Number.isInteger(data.nextPointId)
+      ? Math.max(data.nextPointId, maxId + 1)
+      : maxId + 1;
+
+    const modes = data.modes || {};
+    modelSolidMode = modes.modelSolidMode !== false;
+    multiSelectMode = !!modes.multiSelectMode;
+    autoWeldEnabled = modes.autoWeldEnabled !== false;
+    extrudeEdgeEnabled = modes.extrudeEdgeEnabled !== false;
+
+    modelSolidBtn.classList.toggle('active', modelSolidMode);
+    modelSolidBtn.textContent = modelSolidMode ? 'Модель: малина-фиолет' : 'Модель: сетка';
+    multiSelectBtn.classList.toggle('active', multiSelectMode);
+    multiSelectBtn.textContent = multiSelectMode ? 'Мультивыбор: вкл' : 'Мультивыбор: выкл';
+    autoWeldBtn.classList.toggle('active', autoWeldEnabled);
+    autoWeldBtn.textContent = autoWeldEnabled ? 'Автосварка: вкл' : 'Автосварка: выкл';
+    extrudeEdgeBtn.classList.toggle('active', extrudeEdgeEnabled);
+    extrudeEdgeBtn.textContent = extrudeEdgeEnabled ? 'Тянуть ребро: вкл' : 'Тянуть ребро: выкл';
+    applyHighPolyMaterial();
+
+    const cam = data.camera;
+    if (cam?.position?.length === 3 && cam.position.every(Number.isFinite)) {
+      camera.position.fromArray(cam.position);
+      if (cam.quaternion?.length === 4) camera.quaternion.fromArray(cam.quaternion);
+      if (cam.zoom && Number.isFinite(cam.zoom)) camera.zoom = cam.zoom;
+      if (cam.target?.length === 3 && cam.target.every(Number.isFinite)) {
+        controls.target.fromArray(cam.target);
+      }
+      camera.updateProjectionMatrix();
+      controls.update();
+    }
+
+    clearSelection();
+    updateActionButtons();
+    updateInfo();
+
+    console.info(
+      `Проект восстановлен: ${points.length} точек, ${edges.length} рёбер, ${faces.length} граней`
+    );
+  }
+
+  projectInput.addEventListener('change', async event => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      const buffer = await file.arrayBuffer();
+      const gltf = await new Promise((resolve, reject) =>
+        new GLTFLoader().parse(buffer, '', resolve, reject));
+      const root = gltf.scene || gltf.scenes?.[0];
+      if (!root) throw new Error('GLB не содержит сцены.');
+
+      let projectNode = null;
+      let projectData = null;
+      root.traverse(node => {
+        if (!projectData && node.userData?.retopProject) {
+          projectNode = node;
+          projectData = node.userData.retopProject;
+        }
+      });
+
+      if (!projectData || projectData.format !== 'retop-session') {
+        throw new Error(
+          'В GLB не найдены данные рабочей сессии. Возможно, это обычная 3D-модель, а не сохранённый проект редактора.'
+        );
+      }
+
+      let high = null;
+      projectNode.traverse(node => {
+        if (!high && node !== projectNode && node.name === 'HIGH_POLY') high = node;
+      });
+      if (!high) {
+        high = projectNode.children.find(child => child.isMesh || child.children?.length);
+      }
+      if (!high) throw new Error('В проекте не найдена исходная HIGH_POLY.');
+
+      if (currentModel) {
+        scene.remove(currentModel);
+        disposeObjectTree(currentModel);
+      }
+      highPolyMeshes = [];
+
+      high.updateWorldMatrix(true, true);
+      const highWorldMatrix = high.matrixWorld.clone();
+      high.parent?.remove(high);
+      high.matrixAutoUpdate = false;
+      high.matrix.copy(highWorldMatrix);
+      high.matrix.decompose(high.position, high.quaternion, high.scale);
+      high.matrixAutoUpdate = true;
+      high.updateMatrix();
+
+      currentModel = high;
+      currentModel.traverse(child => {
+        if (child.isMesh && child.geometry) {
+          child.material = createHighPolyMaterial();
+          child.renderOrder = 0;
+          highPolyMeshes.push(child);
+        }
+      });
+      scene.add(currentModel);
+      restoreTopology(projectData.topology);
+
+      currentModel.updateMatrixWorld(true);
+      pointsGroup.updateMatrixWorld(true);
+      edgesGroup.updateMatrixWorld(true);
+      facesGroup.updateMatrixWorld(true);
+      renderer.render(scene, camera);
+
+      disposeObjectTree(root);
+    } catch (error) {
+      console.error('Project load failed:', error);
+      alert('Не удалось открыть проект: ' + (error?.message || error));
+    } finally {
+      event.target.value = '';
+    }
+  });
+
+  saveProjectBtn.addEventListener('click', saveProjectGLB);
+  document.getElementById('openProjectBtn')?.addEventListener('click', () => projectInput.click());
+
   document.getElementById('clearBtn').addEventListener('click', () => {
     if (!currentModel) return;
     scene.remove(currentModel);
@@ -1256,11 +2746,17 @@
     const viewportHeight = renderer.domElement.clientHeight || window.innerHeight;
     const halfFovTangent = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
 
+    const cameraDirection = new THREE.Vector3();
+    camera.getWorldDirection(cameraDirection);
+
     for (const point of points) {
       const distance = camera.position.distanceTo(point.position);
       const worldUnitsPerPixel = (2 * distance * halfFovTangent) / viewportHeight;
       const desiredWorldDiameter = POINT_SCREEN_SIZE * worldUnitsPerPixel;
       point.mesh.scale.setScalar(desiredWorldDiameter / 0.03);
+
+      point.mesh.position.copy(point.position)
+        .addScaledVector(cameraDirection, -Math.max(0.012, worldUnitsPerPixel * 1.5));
     }
   }
 
