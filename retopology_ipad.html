@@ -44,11 +44,15 @@
     #ui #formSteps button { font-size: 12px; padding: 6px 0; }
     .step { display: flex; flex-direction: column; gap: 8px; }
     #modeTabs button.active, #formSteps button.active { background: #f2f2f2; color: #171717; }
+    #imageTools { display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: 10px; background: #000a; }
+    #ui #imageTools button { font-size: 12px; padding: 6px 2px; }
+    #layerTools { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
     #nodeTools { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 8px; border-radius: 10px; background: #000a; }
     #ui #nodeTools button { font-size: 12px; padding: 6px 2px; }
     #ui #nodeAutoBtn:disabled { background: #444; color: #ccc; }
     #nodeTools .wide { grid-column: 1 / -1; }
-    #nodeTools button.active, #formModelBtn.active, #veinBtn.active, #mirrorBtn.active { background: #1976d2; color: white; }
+    #nodeTools button.active, #formModelBtn.active, #veinBtn.active, #mirrorBtn.active,
+    #imageMoveBtn.active, #imageTextureBtn.active { background: #1976d2; color: white; }
     #newFormBtn, #closeFormBtn { background: #388e3c; color: white; font-weight: 600; }
     #deleteNodeBtn, #deleteFormBtn { background: #b71c1c; color: white; }
     #formGlbBtn, #formObjBtn { background: #1565c0; color: white; font-weight: 600; }
@@ -202,6 +206,21 @@
   <div class="step" id="contourStep" role="tabpanel" aria-labelledby="step_contour">
     <button id="formPlaneBtn">Плоскость: спереди</button>
     <button id="facePlaneBtn">Смотреть на плоскость</button>
+    <button id="imageBtn">Картинка под контур</button>
+    <input type="file" id="imageInput" accept="image/*" style="display:none">
+    <div id="imageTools" hidden>
+      <button id="imageMoveBtn">Двигать картинку: выкл</button>
+      <label>Размер <span id="imageScaleValue"></span>
+        <input type="range" id="imageScale" min="20" max="300" step="5" value="100">
+      </label>
+      <label>Поворот <span id="imageRotateValue"></span>
+        <input type="range" id="imageRotate" min="-180" max="180" step="1" value="0">
+      </label>
+      <label>Видимость <span id="imageOpacityValue"></span>
+        <input type="range" id="imageOpacity" min="0" max="100" step="10" value="80">
+      </label>
+      <button id="imageRemoveBtn">Убрать картинку</button>
+    </div>
     <button id="closeFormBtn" hidden>Замкнуть контур</button>
     <button id="mirrorBtn">Симметрия: выкл</button>
     <div id="nodeTools" hidden>
@@ -245,11 +264,18 @@
     <button id="flattenBtn">Выпрямить</button>
   </div>
   <button id="formModelBtn">Модель и ретоп: скрыты</button>
+  <button id="imageTextureBtn" hidden>Фото на модели: вкл</button>
   <button id="formGlbBtn">Экспорт листа GLB</button>
   <button id="formObjBtn">Экспорт листа OBJ</button>
+  <div id="layerTools" hidden>
+    <button id="layerDownBtn">Лист ниже</button>
+    <button id="layerUpBtn">Лист выше</button>
+  </div>
   <button id="deleteFormBtn" hidden>Удалить форму</button>
   <div class="hint">
     <b>Контур.</b> Коснись плоскости — новая точка, потяни — появятся ручки. Голубая точка замыкает контур. Коснись линии — точка вставится в неё<br>
+    <b>Картинка.</b> Загрузи лист или целую ветку и обводи точками чуть внутри края. Каждый лист и стебель — «Новая форма» по той же картинке, в экспорт они уйдут вместе. «Фото на модели» кладёт снимок на модель и в GLB<br>
+    <b>Внахлёст.</b> Листья могут перекрываться: «Выше» и «Ниже» меняют порядок, между ними есть небольшой зазор<br>
     <b>Симметрия.</b> Включи «Симметрия» и веди один бок от розовой оси до неё же: вторая половина строится сама. На готовом листе кнопка отражает одну сторону, повторное нажатие отпускает половины<br>
     <b>Разрезы.</b> Проведи пером через лист — добавится разрез. Розовые точки двигают жилку<br>
     <b>Изгиб.</b> Перо и мышь крутят камеру<br>
@@ -1500,7 +1526,8 @@
       gesture.moved = true;
       // простой клик по точке историю не засоряет
       if (gesture.type === 'drag' || gesture.type === 'formHandle' ||
-        gesture.type === 'formAxis' || (gesture.type === 'formNode' && !gesture.saved)) pushUndo();
+        gesture.type === 'formAxis' ||
+        gesture.type === 'formImage' || (gesture.type === 'formNode' && !gesture.saved)) pushUndo();
     }
     if (gesture.type.startsWith('form')) {
       moveFormGesture(event);
@@ -1618,6 +1645,10 @@
   let selectedNode = null;
   let formsDirty = true;
   let showModelInForms = false;
+  // Картинка под контуром: form.image = { id, x, y, width, scale, rotate, opacity, texture },
+  // сами снимки лежат здесь: id -> { src, element, aspect, map }. В отмену они не копируются.
+  const formImages = new Map();
+  let movingImage = false;
   let formStep = 'contour'; // 'contour', 'cuts' или 'bend'
   const newCuts = () => ({ vein: false, axis: null, ribs: 0, slant: 20, sides: 0, strokes: [] });
   const newBend = () => ({ bend: 0, tip: 0, cup: 0, twist: 0 });
@@ -1630,7 +1661,10 @@
     formBend: [form => form.bend, 'bend', '°'],
     formTip: [form => form.bend, 'tip', '°'],
     formCup: [form => form.bend, 'cup', '°'],
-    formTwist: [form => form.bend, 'twist', '°']
+    formTwist: [form => form.bend, 'twist', '°'],
+    imageScale: [form => form.image, 'scale', '%'],
+    imageRotate: [form => form.image, 'rotate', '°'],
+    imageOpacity: [form => form.image, 'opacity', '%']
   };
   const formMeshes = new WeakMap(); // форма -> посчитанный контур и треугольники
   const formsChanged = () => { formsDirty = true; };
@@ -1661,7 +1695,12 @@
   const formDots = new THREE.Points(new THREE.BufferGeometry(), pointsMaterial.clone());
   formDots.material.onBeforeCompile = pointsMaterial.onBeforeCompile;
   formDots.material.depthTest = false;
-  [formGrid, formSolid, formFill, formLines, formDots].forEach((object, i) => {
+  const leafMaterial = formSolid.material;
+  const formPicture = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({
+    transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2
+  }));
+  [formPicture, formGrid, formSolid, formFill, formLines, formDots].forEach((object, i) => {
     object.frustumCulled = false;
     object.renderOrder = 4 + i;
     formGroup.add(object);
@@ -1671,6 +1710,30 @@
   function formBasis(form) {
     const { u, v } = FORM_PLANES[form.plane];
     return { origin: new THREE.Vector3(...form.origin), u, v, n: new THREE.Vector3().crossVectors(u, v) };
+  }
+
+  // Листья одной плоскости лежат стопкой: позже в списке — выше. Зазор нужен,
+  // чтобы перекрытые листья не мерцали и читались как объём
+  const LAYER_GAP = 0.01; // доля размера формы
+  const layerStack = form => forms.filter(item =>
+    item.plane === form.plane && item.origin.every((value, i) => value === form.origin[i]));
+
+  function layerOrigin(form) {
+    const { origin, n } = formBasis(form);
+    const layer = Math.max(0, layerStack(form).indexOf(form));
+    return origin.addScaledVector(n, layer * form.size * LAYER_GAP);
+  }
+
+  function moveLayer(step) {
+    if (!activeForm) return;
+    const stack = layerStack(activeForm);
+    const other = stack[stack.indexOf(activeForm) + step];
+    if (!other) return;
+    endGesture();
+    pushUndo();
+    const a = forms.indexOf(activeForm), b = forms.indexOf(other);
+    [forms[a], forms[b]] = [other, activeForm];
+    formsChanged();
   }
 
   function formToWorld(form) {
@@ -1698,9 +1761,11 @@
       size: activeForm?.size || modelSize,
       detail: activeForm?.detail || 3,
       closed: false,
-      mirror: activeForm?.mirror ? [0, 0, 0, 1] : null,
+      // Листья на картинке стоят где угодно, общая ось по центру сетки им не подходит
+      mirror: activeForm?.mirror && !activeForm.image ? [0, 0, 0, 1] : null,
       cuts: newCuts(),
       bend: newBend(),
+      image: activeForm?.image ? { ...activeForm.image } : null, // с одного снимка можно снять несколько листьев
       nodes: []
     };
     forms.push(form);
@@ -1717,9 +1782,15 @@
     const { origin, n } = formBasis(form);
     const center = origin.clone();
     let radius = form.size * 0.5;
-    if (form.nodes.length > 1) {
-      const toWorld = formToWorld(form);
-      const box = new THREE.Box3().setFromPoints(formNodes(form).map(node => toWorld(node.x, node.y)));
+    const toWorld = formToWorld(form);
+    // На изгибе видна вся ветка, пустая форма показывает картинку целиком
+    let points = (threeQuarter ? layerStack(form) : [form])
+      .flatMap(item => formNodes(item).map(node => toWorld(node.x, node.y)));
+    if (points.length < 2 && formImages.has(form.image?.id)) {
+      points = imageFrame(form.image).corners.map(p => toWorld(...p));
+    }
+    if (points.length > 1) {
+      const box = new THREE.Box3().setFromPoints(points);
       box.getCenter(center);
       radius = Math.max(box.getSize(new THREE.Vector3()).length() * 0.55, form.size * 0.05);
     } else {
@@ -2237,9 +2308,166 @@
     });
   }
 
+  // ----- Картинка листа -----
+  function decodeImage(src) {
+    return new Promise((resolve, reject) => {
+      const element = new Image();
+      element.onload = () => element.naturalWidth && element.naturalHeight
+        ? resolve(element) : reject(new Error('Картинка пустая.'));
+      element.onerror = () => reject(new Error('Браузер не смог прочитать картинку. Попробуй JPG или PNG.'));
+      element.src = src;
+    });
+  }
+
+  async function registerImage(id, src) {
+    const element = await decodeImage(src);
+    const map = new THREE.Texture(element);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.anisotropy = 4;
+    map.needsUpdate = true;
+    formImages.set(id, { src, element, map, aspect: element.naturalHeight / element.naturalWidth });
+  }
+
+  // Фото с камеры ужимаем до 2048 по длинной стороне. PNG оставляем, только если в нём есть прозрачность
+  async function loadFormImage(file) {
+    const url = URL.createObjectURL(file);
+    try {
+      const element = await decodeImage(url);
+      const ratio = Math.min(1, 2048 / Math.max(element.naturalWidth, element.naturalHeight));
+      const picture = document.createElement('canvas');
+      picture.width = Math.max(1, Math.round(element.naturalWidth * ratio));
+      picture.height = Math.max(1, Math.round(element.naturalHeight * ratio));
+      const context = picture.getContext('2d', { willReadFrequently: true });
+      context.drawImage(element, 0, 0, picture.width, picture.height);
+      const { data } = context.getImageData(0, 0, picture.width, picture.height);
+      let clear = false;
+      for (let i = 3; i < data.length && !clear; i += 4) clear = data[i] < 250;
+      const id = `image_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      await registerImage(id, clear ? picture.toDataURL('image/png') : picture.toDataURL('image/jpeg', 0.88));
+      return id;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  async function openFormImage(event) {
+    const input = event.target;
+    const file = input.files?.[0];
+    if (!file) return;
+    endGesture();
+    try {
+      const id = await loadFormImage(file);
+      pushUndo();
+      const form = activeForm || createForm();
+      const { aspect } = formImages.get(id);
+      // Снимок целиком помещается в сетку и стоит на её нижней линии
+      const width = form.size * 1.1 / Math.max(1, aspect);
+      const old = form.image?.id;
+      const image = {
+        id, x: 0, y: width * aspect / 2, width, scale: 100, rotate: 0, opacity: 80, texture: true
+      };
+      for (const item of forms) if (item === form || sharesImage(item, old)) item.image = { ...image };
+      setFormStep('contour');
+      form.nodes.length || facePlane();
+    } catch (error) {
+      console.error(error);
+      alert('Не удалось загрузить картинку: ' + (error?.message || error));
+    } finally {
+      input.value = '';
+      formsChanged();
+    }
+  }
+
+  // Формы с одним снимком: лист, соседний лист, стебель. Положение и вид снимка у них общие
+  const sharesImage = (form, id) => !!form.image && form.image.id === id;
+
+  function shareImage() {
+    const image = activeForm?.image;
+    if (!image) return;
+    for (const form of forms) {
+      if (form !== activeForm && sharesImage(form, image.id)) Object.assign(form.image, image);
+    }
+  }
+
+  // Место на плоскости -> доля снимка: (0, 0) слева внизу, (1, 1) справа вверху
+  function imageFrame({ id, x, y, width, scale, rotate }) {
+    const w = width * scale / 100;
+    const h = w * formImages.get(id).aspect;
+    const angle = THREE.MathUtils.degToRad(rotate);
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    return {
+      corners: [[-w, -h], [w, -h], [w, h], [-w, h]]
+        .map(([a, b]) => [x + (a * cos - b * sin) / 2, y + (a * sin + b * cos) / 2]),
+      uv: ([px, py]) => [
+        0.5 + ((px - x) * cos + (py - y) * sin) / w,
+        0.5 + (-(px - x) * sin + (py - y) * cos) / h
+      ]
+    };
+  }
+
+  const hasPhoto = form => !!form.image?.texture && formImages.has(form.image.id);
+
+  function drawPicture() {
+    const image = formStep !== 'bend' && activeForm?.image;
+    formPicture.visible = !!image && image.opacity > 0 && formImages.has(image.id);
+    // Под полупрозрачной заливкой снимок должен быть виден
+    formFill.material.opacity = formPicture.visible ? 0.25 : 0.75;
+    if (!formPicture.visible) return;
+    const { corners } = imageFrame(image);
+    const toWorld = formToWorld(activeForm);
+    formPicture.geometry.dispose();
+    const geometry = formPicture.geometry = new THREE.BufferGeometry().setFromPoints(corners.map(p => toWorld(...p)));
+    geometry.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2));
+    geometry.setIndex([0, 1, 2, 0, 2, 3]);
+    const { map } = formImages.get(image.id);
+    if (formPicture.material.map !== map) {
+      formPicture.material.map = map;
+      formPicture.material.needsUpdate = true;
+    }
+    formPicture.material.opacity = image.opacity / 100;
+  }
+
+  // Прозрачные места снимка закрашиваем его средним цветом: материал листа непрозрачный
+  function exportPicture({ element, src }) {
+    if (src.startsWith('data:image/jpeg')) return element;
+    const picture = document.createElement('canvas');
+    picture.width = element.naturalWidth;
+    picture.height = element.naturalHeight;
+    const context = picture.getContext('2d', { willReadFrequently: true });
+    context.drawImage(element, 0, 0);
+    const { data } = context.getImageData(0, 0, picture.width, picture.height);
+    const sum = [0, 0, 0];
+    let weight = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      for (let k = 0; k < 3; k++) sum[k] += data[i + k] * data[i + 3];
+      weight += data[i + 3];
+    }
+    context.globalCompositeOperation = 'destination-over';
+    context.fillStyle = `rgb(${sum.map(value => Math.round(value / (weight || 1))).join(',')})`;
+    context.fillRect(0, 0, picture.width, picture.height);
+    return picture;
+  }
+
+  const photoMaterials = new Map(); // id снимка -> материал объёмного листа
+  function photoMaterial(id) {
+    if (!photoMaterials.has(id)) {
+      const material = leafMaterial.clone();
+      // Свет сцены розоватый: половину яркости берём прямо из снимка, чтобы цвета не уплывали
+      material.color.set(0x808080);
+      material.emissive.set(0x999999);
+      const map = new THREE.Texture(exportPicture(formImages.get(id))); // вид тот же, что уйдёт в GLB
+      map.colorSpace = THREE.SRGBColorSpace;
+      map.needsUpdate = true;
+      material.map = material.emissiveMap = map;
+      photoMaterials.set(id, material);
+    }
+    return photoMaterials.get(id);
+  }
+
   // ----- Отрисовка -----
   function syncForms() {
     formsDirty = false;
+    shareImage();
     const fill = { positions: [], colors: [] };
     const lines = { positions: [], colors: [] };
     const dots = { positions: [], colors: [] };
@@ -2256,9 +2484,14 @@
       const active = form === activeForm;
       const toWorld = formToWorld(form);
       if (bending && mesh.tris.length) {
-        const { origin } = formBasis(form);
+        const origin = layerOrigin(form);
         const world = bendForm(form, mesh).map(p => p.add(origin));
-        solid.push({ positions: world, tris: mesh.tris });
+        solid.push({
+          positions: world,
+          tris: mesh.tris,
+          material: hasPhoto(form) ? photoMaterial(form.image.id) : leafMaterial,
+          uvs: hasPhoto(form) ? mesh.points.map(imageFrame(form.image).uv) : mesh.points.map(() => [0, 0])
+        });
         for (const [a, b] of mesh.edges) {
           put(lines, world[a], FORM_COLOR.cell);
           put(lines, world[b], FORM_COLOR.cell);
@@ -2332,6 +2565,7 @@
     }
 
     setSolid(solid);
+    drawPicture();
     formLines.material.depthTest = bending; // на объёмном листе дальние линии закрыты им самим
     fillBatch(formFill, fill.positions, fill.colors);
     fillBatch(formLines, lines.positions, lines.colors);
@@ -2350,11 +2584,14 @@
     if (!items.length) return;
     const index = [];
     let base = 0;
-    for (const { positions, tris } of items) {
-      for (const tri of tris) index.push(...tri.map(i => i + base));
+    for (const [i, { positions, tris }] of items.entries()) {
+      geometry.addGroup(index.length, tris.length * 3, i);
+      for (const tri of tris) index.push(...tri.map(k => k + base));
       base += positions.length;
     }
+    formSolid.material = items.map(item => item.material);
     geometry.setFromPoints(items.flatMap(item => item.positions));
+    geometry.setAttribute('uv', new THREE.Float32BufferAttribute(items.flatMap(item => item.uvs.flat()), 2));
     geometry.setIndex(index);
     geometry.computeVertexNormals();
   }
@@ -2394,6 +2631,10 @@
       $(`node_${mode}`).setAttribute('aria-pressed', on);
     }
     $('nodeAutoBtn').disabled = !selectedNode || selectedNode.mode === 'sharp' || selectedNode.auto;
+    const stack = activeForm ? layerStack(activeForm) : [];
+    show('layerTools', stack.length > 1);
+    $('layerDownBtn').disabled = stack[0] === activeForm;
+    $('layerUpBtn').disabled = stack.at(-1) === activeForm;
     show('deleteFormBtn', !!activeForm?.nodes.length);
     $('formPlaneBtn').textContent = `Плоскость: ${FORM_PLANES[activeForm?.plane || 'front'].label}`;
     for (const step of ['contour', 'cuts', 'bend']) {
@@ -2403,13 +2644,18 @@
       $(`step_${step}`).setAttribute('aria-selected', on);
       $(`step_${step}`).disabled = step !== 'contour' && !activeForm?.closed;
     }
-    const { mirror, cuts } = activeForm || {};
+    const { mirror, cuts, image } = activeForm || {};
+    show('imageTools', !!image);
+    show('imageTextureBtn', !!image);
+    $('imageBtn').textContent = image ? 'Другая картинка' : 'Картинка под контур';
+    setToggle('imageMoveBtn', movingImage, `Двигать картинку: ${movingImage ? 'вкл' : 'выкл'}`);
+    setToggle('imageTextureBtn', !!image?.texture, `Фото на модели: ${image?.texture ? 'вкл' : 'выкл'}`);
     setToggle('mirrorBtn', !!mirror, `Симметрия: ${mirror ? 'вкл' : 'выкл'}`);
     setToggle('veinBtn', !!cuts?.vein, `Жилка: ${cuts?.vein ? 'вкл' : 'выкл'}`);
     show('clearCutsBtn', !!cuts?.strokes.length);
     $('clearCutsBtn').textContent = `Убрать разрезы пером: ${cuts?.strokes.length || 0}`;
     for (const [id, [owner, key, unit]] of Object.entries(FORM_SLIDERS)) {
-      if (!activeForm) continue;
+      if (!activeForm || !owner(activeForm)) continue;
       const value = owner(activeForm)[key];
       $(id).value = value;
       $(`${id}Value`).textContent = value + unit;
@@ -2515,6 +2761,11 @@
     const project = createProjector();
     const toWorld = formToWorld(form);
 
+    if (movingImage && form.image && formStep === 'contour') {
+      const place = formPointFromEvent(event, form);
+      return place ? { type: 'formImage', dx: form.image.x - place.x, dy: form.image.y - place.y } : { type: 'none' };
+    }
+
     if (formStep === 'cuts') {
       const place = formPointFromEvent(event, form);
       if (!place) return { type: 'none' };
@@ -2547,9 +2798,9 @@
       return { type: 'formNode', node: selectedNode, dx: 0, dy: 0, saved: true };
     }
 
-    // Касание другой формы делает её активной
-    if (form.closed || !form.nodes.length) {
-      const other = forms.find(item => {
+    // Касание другой формы делает её активной. Но по картинке новый лист часто начинают прямо поверх стебля
+    if (form.closed || (!form.nodes.length && !form.image)) {
+      const other = forms.findLast(item => { // из перекрытых берём верхнюю
         const p = item !== form && item.closed && formPointFromEvent(event, item);
         return p && insideOutline(formMeshes.get(item)?.outline || [], p.x, p.y);
       });
@@ -2589,7 +2840,10 @@
     }
     const position = formPointFromEvent(event, activeForm);
     if (!position) return;
-    if (type === 'formAxis') {
+    if (type === 'formImage') {
+      activeForm.image.x = position.x + gesture.dx;
+      activeForm.image.y = position.y + gesture.dy;
+    } else if (type === 'formAxis') {
       const axis = [...formAxis(activeForm)];
       axis[gesture.end * 2] = position.x;
       axis[gesture.end * 2 + 1] = position.y;
@@ -2695,6 +2949,7 @@
     if (step === formStep || !activeForm) return;
     endGesture();
     const was = formStep;
+    movingImage = false;
     formStep = step;
     selectedNode = null;
     if (step === 'bend') facePlane(true);
@@ -2770,8 +3025,22 @@
     mirror: form.mirror && [...form.mirror],
     cuts: structuredClone(form.cuts),
     bend: { ...form.bend },
+    image: form.image && { ...form.image },
     nodes: form.nodes.map(node => ({ ...node, in: [...node.in], out: [...node.out] }))
   }));
+
+  // Снимки, которые нужны формам: в файл проекта каждый попадает один раз
+  const usedImages = () => Object.fromEntries(forms
+    .filter(form => formImages.has(form.image?.id))
+    .map(form => [form.image.id, formImages.get(form.image.id).src]));
+
+  async function readProjectImages(images) {
+    for (const [id, src] of Object.entries(images || {})) {
+      if (formImages.has(id) || typeof src !== 'string' || !/^data:image\/(png|jpeg);base64,/.test(src)) continue;
+      // Проект важнее подложки: если снимок повреждён, открываем без него
+      await registerImage(id, src).catch(error => console.warn('Картинка проекта не прочитана:', error));
+    }
+  }
 
   // Проверяем файл: битая форма не должна сломать открытие проекта
   function readProjectForms(data) {
@@ -2807,11 +3076,22 @@
       cup: number(bend?.cup, -90, 90, 0),
       twist: number(bend?.twist, -180, 180, 0)
     });
-    return data.map(({ plane, origin, size, detail, closed, mirror, cuts, bend, nodes }) => ({
+    const readImage = (image, size) => image && formImages.has(image.id) ? {
+      id: image.id,
+      x: number(image.x, -1e9, 1e9, 0),
+      y: number(image.y, -1e9, 1e9, 0),
+      width: number(image.width, size * 1e-3, size * 1e3, size),
+      scale: number(image.scale, 20, 300, 100),
+      rotate: number(image.rotate, -180, 180, 0),
+      opacity: number(image.opacity, 0, 100, 80),
+      texture: image.texture !== false
+    } : null;
+    return data.map(({ plane, origin, size, detail, closed, mirror, cuts, bend, image, nodes }) => ({
       plane, size,
       mirror: readMirror(mirror),
       cuts: readCuts(cuts),
       bend: readBend(bend),
+      image: readImage(image, size),
       origin: [...origin],
       detail: THREE.MathUtils.clamp(Math.round(detail) || 3, 1, 5),
       closed: !!closed && nodes.length >= 3,
@@ -2837,7 +3117,7 @@
       return null;
     }
     return result.map(({ form, mesh, name }) => {
-      const { origin } = formBasis(form);
+      const origin = layerOrigin(form);
       const xs = mesh.points.map(p => p[0]);
       const ys = mesh.points.map(p => p[1]);
       const minX = Math.min(...xs), minY = Math.min(...ys);
@@ -2847,7 +3127,7 @@
       const positions = bendForm(form, mesh);
       if (form.cuts.vein) { // лист с жилкой вращается вокруг её начала
         const [x, y] = mesh.axis;
-        const root = formToWorld(form)(x, y).sub(origin);
+        const root = formToWorld(form)(x, y).sub(formBasis(form).origin);
         for (const p of positions) p.sub(root);
         origin.add(root);
       }
@@ -2856,7 +3136,9 @@
       geometry.computeVertexNormals();
       return {
         name, origin, positions, geometry, tris: mesh.tris,
-        uvs: mesh.points.map(([x, y]) => [
+        photo: hasPhoto(form) ? form.image.id : null,
+        // С фото развёртка совпадает со снимком, поэтому лист сразу раскрашен
+        uvs: hasPhoto(form) ? mesh.points.map(imageFrame(form.image).uv) : mesh.points.map(([x, y]) => [
           0.5 + (x - minX - width / 2) * scale, 0.5 + (y - minY - height / 2) * scale
         ])
       };
@@ -2890,10 +3172,24 @@
     const items = formsForExport();
     if (!items) return;
     const root = new THREE.Scene();
-    for (const { name, origin, geometry, uvs } of items) {
+    const maps = new Map(); // один снимок на несколько листьев пишется в файл один раз
+    for (const { name, origin, geometry, uvs, photo } of items) {
       geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs.flatMap(([s, t]) => [s, 1 - t]), 2));
       const material = new THREE.MeshStandardMaterial({ color: 0x5aa84f, roughness: 0.8, side: THREE.DoubleSide });
       material.name = name;
+      if (photo) {
+        if (!maps.has(photo)) {
+          const image = formImages.get(photo);
+          const map = new THREE.Texture(exportPicture(image));
+          map.name = 'Leaf_photo';
+          map.colorSpace = THREE.SRGBColorSpace;
+          map.flipY = false; // в glTF начало картинки вверху, UV уже перевёрнуты
+          map.userData.mimeType = image.src.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png';
+          maps.set(photo, map);
+        }
+        material.color.set(0xffffff);
+        material.map = maps.get(photo);
+      }
       const mesh = new THREE.Mesh(geometry, material);
       mesh.name = name;
       mesh.position.copy(origin);
@@ -3301,7 +3597,10 @@
       const root = await parseModelFile(file);
       if (!root) throw new Error('В файле не найдена модель.');
       const projectNode = findProjectNode(root);
-      if (projectNode) openProject(projectNode);
+      if (projectNode) {
+        await readProjectImages(projectNode.userData.retopProject.topology?.images);
+        openProject(projectNode);
+      }
       else if (projectOnly) {
         throw new Error('В GLB не найдены данные рабочей сессии. Возможно, это обычная 3D-модель, а не сохранённый проект редактора.');
       } else openModel(root);
@@ -3410,6 +3709,7 @@
       points: snapshot.points.map((position, i) => ({ id: points[i].id, position })),
       nextPointId,
       forms: copyForms(),
+      images: usedImages(),
       activeForm: forms.indexOf(activeForm),
       withoutHighPoly: !highPolyMeshes.length,
       modes: { appMode, modelSolidMode, multiSelectMode, autoWeldEnabled, extrudeEdgeEnabled },
@@ -3423,7 +3723,7 @@
   }
 
   function saveProject(event) {
-    if (!highPolyMeshes.length && !points.length && !forms.some(form => form.nodes.length)) {
+    if (!highPolyMeshes.length && !points.length && !forms.some(form => form.nodes.length || form.image)) {
       alert('Пока нечего сохранять: загрузи модель или нарисуй форму.');
       return;
     }
@@ -3431,7 +3731,7 @@
       const topology = getProjectData();
       const root = new THREE.Group();
       root.name = 'RETOP_PROJECT';
-      root.userData.retopProject = { format: 'retop-session', version: 4, topology };
+      root.userData.retopProject = { format: 'retop-session', version: 5, topology };
 
       const high = new THREE.Group();
       high.name = 'HIGH_POLY';
@@ -3525,11 +3825,16 @@
   }));
   onClick('deleteNodeBtn', deleteNode);
   onClick('deleteFormBtn', deleteForm);
+  onClick('layerUpBtn', () => moveLayer(1));
+  onClick('layerDownBtn', () => moveLayer(-1));
   onClick('formModelBtn', () => { showModelInForms = !showModelInForms; syncAppMode(); });
   onClick('formGlbBtn', exportFormsGLB);
   onClick('formObjBtn', exportFormsOBJ);
   for (const step of ['contour', 'cuts', 'bend']) onClick(`step_${step}`, () => setFormStep(step));
   onClick('mirrorBtn', toggleMirror);
+  onClick('imageBtn', () => $('imageInput').click());
+  $('imageInput').addEventListener('change', openFormImage);
+  onClick('imageMoveBtn', () => { movingImage = !movingImage; selectedNode = null; formsChanged(); });
   const changeForm = change => {
     if (!activeForm) return;
     endGesture();
@@ -3537,6 +3842,11 @@
     change(activeForm);
     formsChanged();
   };
+  onClick('imageTextureBtn', () => changeForm(({ image }) => { image.texture = !image.texture; }));
+  onClick('imageRemoveBtn', () => changeForm(({ image }) => {
+    for (const form of forms) if (sharesImage(form, image.id)) form.image = null;
+    movingImage = false;
+  }));
   onClick('veinBtn', () => changeForm(({ cuts }) => { cuts.vein = !cuts.vein; }));
   onClick('clearCutsBtn', () => changeForm(({ cuts }) => { cuts.strokes = []; }));
   onClick('flattenBtn', () => changeForm(form => { form.bend = newBend(); }));
@@ -3544,7 +3854,7 @@
   let sliderMoving = false; // одно движение ползунка — один шаг отмены
   for (const [id, [owner, key]] of Object.entries(FORM_SLIDERS)) {
     $(id).addEventListener('input', event => {
-      if (!activeForm) return;
+      if (!activeForm || !owner(activeForm)) return;
       const value = Number(event.target.value);
       if (!sliderMoving) pushUndo();
       sliderMoving = true;
