@@ -108,7 +108,7 @@
     #faceTools button:disabled { opacity: .6; }
     #faceTools #deleteFacesBtn { background: #b71c1c; color: white; font-weight: 600; }
     #stitchBtn { background: #388e3c; color: white; font-weight: 600; }
-    #snapBtn.active, #facesBtn.active, #bordersBtn.active, #faceTools #lassoThroughBtn.active,
+    #snapBtn.active, #facesBtn.active, #fillBtn.active, #bordersBtn.active, #faceTools #lassoThroughBtn.active,
     #multiSelectBtn.active, #autoWeldBtn.active, #extrudeEdgeBtn.active, #modelSolidBtn.active, #ringLoopBtn.active, #knifeBtn.active {
       background: #1976d2;
       color: white;
@@ -215,6 +215,7 @@
   <button id="snapBtn" class="active">Липнуть к модели: вкл</button>
   <button id="facesBtn">Выделять полигоны: выкл</button>
   <button id="bordersBtn">Открытые края: выкл</button>
+  <button id="fillBtn">Закрыть дырку: выкл</button>
   <button id="stitchBtn">Сшить края</button>
   <button id="projectAllBtn">Прижать сетку к поверхности</button>
   <button id="knifeBtn">Нож: выкл</button>
@@ -231,6 +232,7 @@
     iPad: стилус — точки/тянуть ребро, пальцы — камера<br>
     ПК: ЛКМ — точки/тянуть ребро, ПКМ/СКМ или Alt+ЛКМ — камера<br>
     <b>Правка лоуполи.</b> «Выделять полигоны»: веди по сетке — кисть, с выделенного полигона — ластик, с пустого места — лассо. Удали кусок, тяни новые грани от оранжевого края, в конце «Сшить края»<br>
+    <b>Дырка.</b> Включи «Закрыть дырку» и коснись её оранжевого края<br>
     Оранжевое ребро — открытый край, красное — лишняя грань на стыке. Тянутся только открытые края<br>
     Цвет: зелёный — нормаль совпадает с хайполи; красный — направлена против неё. Кнопка согласует соседей и при необходимости переворачивает всю сетку целиком. Нож режет только видимую грань. | Кольцевой луп: два поперечных штриха | Ctrl/Cmd+Z — Undo
   </div>
@@ -425,6 +427,7 @@
   let snapEnabled = true;     // точки липнут к поверхности модели; иначе ходят в плоскости экрана
   let showBorders = false;    // подсветка открытых краёв
   let faceSelectMode = false;
+  let fillMode = false;       // касание открытого края закрывает дырку
   let lassoThrough = false;   // лассо берёт и обратную сторону
   let meshFileName = '';      // имя загруженной лоуполи; пусто, если сетка построена с нуля
   let surfaceIsLowPoly = false; // поверхностью служит копия самой загруженной лоуполи
@@ -991,10 +994,11 @@
     return candidates.find(c => isVisible(c.point.position, modelSize * 0.01))?.point || null;
   }
 
-  function findEdgeAtScreen(x, y) {
+  function findEdgeAtScreen(x, y, radius = EDGE_HIT_SCREEN_RADIUS, openOnly = false) {
     const project = createProjector();
     const candidates = [];
     for (const edge of edges.values()) {
+      if (openOnly && edge.use !== 1) continue;
       const a = project(edge.a.position);
       const b = project(edge.b.position);
       if (!a || !b) continue;
@@ -1004,7 +1008,7 @@
       const t = lengthSq < 1e-6 ? 0
         : THREE.MathUtils.clamp(((x - a.x) * vx + (y - a.y) * vy) / lengthSq, 0, 1);
       const d = Math.hypot(x - (a.x + t * vx), y - (a.y + t * vy));
-      if (d <= EDGE_HIT_SCREEN_RADIUS) candidates.push({ edge, t, d });
+      if (d <= radius) candidates.push({ edge, t, d });
     }
     candidates.sort((a, b) => a.d - b.d);
     const position = new THREE.Vector3();
@@ -1185,7 +1189,9 @@
       face.color = COLOR.faceBroken;
     } else {
       face.tris = triangulate(face.points, area);
-      face.color = !highPolyMeshes.length || area.dot(referenceNormal(polygonCenter(face.points))) >= 0
+      // Грань поперёк поверхности (крышка на торце) не ошибка, красным красим только явный разворот
+      face.color = !highPolyMeshes.length ||
+        area.dot(referenceNormal(polygonCenter(face.points))) >= -0.3 * area.length()
         ? COLOR.faceOk : COLOR.faceFlipped;
     }
     dirtyFaces.add(face);
@@ -1512,6 +1518,255 @@
       (open ? `Открытых краёв осталось: ${open}, они подсвечены оранжевым.` : 'Открытых краёв не осталось.'));
   }
 
+  // ===== Закрытие дырки =====
+  const MAX_HOLE = 200;
+
+  // Кратчайшее кольцо открытых рёбер через заданное. Обход — навстречу граням вокруг,
+  // поэтому новые грани сразу смотрят в ту же сторону.
+  function findHole(edge) {
+    const next = new Map();
+    const link = (from, to) => next.has(from) ? next.get(from).push(to) : next.set(from, [to]);
+    let start = null;
+    for (const { points: pts } of faces) {
+      pts.forEach((a, i) => {
+        const b = pts[(i + 1) % pts.length];
+        const side = edges.get(edgeKey(a, b));
+        if (side?.use !== 1) return;
+        if (side === edge) start = [b, a];
+        else link(b, a);
+      });
+    }
+    if (!start) return null;
+    const search = () => {
+      const [tail, head] = start;
+      const from = new Map([[head, null]]);
+      const queue = [head];
+      for (let q = 0; q < queue.length && !from.has(tail); q++) {
+        for (const point of next.get(queue[q]) || []) {
+          if (from.has(point)) continue;
+          from.set(point, queue[q]);
+          queue.push(point);
+        }
+      }
+      if (!from.has(tail)) return null;
+      const loop = [];
+      for (let point = tail; point; point = from.get(point)) loop.push(point);
+      return loop.reverse();
+    };
+    const loop = search();
+    if (loop) return { loop, agreed: true };
+    // Грани вокруг развёрнуты вразнобой: ищем кольцо без учёта направления
+    for (const [from, list] of [...next].map(([from, list]) => [from, [...list]])) {
+      for (const to of list) link(to, from);
+    }
+    const any = search();
+    return any && { loop: any, agreed: false };
+  }
+
+  // Внешний край лоскута — тоже кольцо, но закрывать его нечем: заплатка легла бы поверх самой сетки
+  function isOuterBorder(loop) {
+    const inLoop = new Set(loop);
+    const around = new THREE.Vector3();
+    let count = 0;
+    for (const face of faces) {
+      if (face.points.some((p, i) => inLoop.has(p) && inLoop.has(face.points[(i + 1) % face.points.length]))) {
+        around.add(polygonAreaVector(face.points).normalize());
+        count++;
+      }
+    }
+    return polygonAreaVector(loop).normalize().dot(around) / count < -0.5; // у трубы нормали вокруг гасят друг друга
+  }
+
+  // Сетка cols × rows, натянутая на кольцо, начиная с точки shift
+  function holeGrid(loop, shift, cols, rows) {
+    const at = i => loop[(shift + i) % loop.length];
+    const grid = [];
+    for (let j = 0; j <= rows; j++) {
+      grid.push([]);
+      for (let i = 0; i <= cols; i++) {
+        const point = j === 0 ? at(i) : i === cols ? at(cols + j)
+          : j === rows ? at(2 * cols + rows - i) : i === 0 ? at(2 * (cols + rows) - j) : null;
+        if (point) {
+          grid[j].push(point);
+          continue;
+        }
+        const u = i / cols;
+        const v = j / rows;
+        const position = new THREE.Vector3()
+          .addScaledVector(at(i).position, 1 - v)
+          .addScaledVector(at(2 * cols + rows - i).position, v)
+          .addScaledVector(at(2 * (cols + rows) - j).position, 1 - u)
+          .addScaledVector(at(cols + j).position, u)
+          .addScaledVector(at(0).position, -(1 - u) * (1 - v))
+          .addScaledVector(at(cols).position, -u * (1 - v))
+          .addScaledVector(at(cols + rows).position, -u * v)
+          .addScaledVector(at(2 * cols + rows).position, -(1 - u) * v);
+        grid[j].push({ position });
+      }
+    }
+    const quads = [];
+    for (let j = 0; j < rows; j++) {
+      for (let i = 0; i < cols; i++) quads.push([grid[j][i], grid[j][i + 1], grid[j + 1][i + 1], grid[j + 1][i]]);
+    }
+    return { quads, inner: grid.slice(1, -1).flatMap(row => row.slice(1, -1)) };
+  }
+
+  // Насколько квады кривые: 0 у квадратов, перевёрнутые и вогнутые штрафуются сильно
+  function gridCost(quads, normal) {
+    const e1 = new THREE.Vector3();
+    const e2 = new THREE.Vector3();
+    let cost = 0;
+    for (const quad of quads) {
+      let shortest = Infinity;
+      let longest = 0;
+      quad.forEach((point, i) => {
+        e1.subVectors(quad[(i + 1) % 4].position, point.position);
+        e2.subVectors(quad[(i + 3) % 4].position, point.position);
+        const lengths = e1.length() * e2.length();
+        shortest = Math.min(shortest, e1.length());
+        longest = Math.max(longest, e1.length());
+        cost += lengths ? Math.abs(e1.dot(e2)) / lengths : 1;
+        if (e1.cross(e2).dot(normal) <= 0) cost += 5;
+      });
+      cost += shortest ? Math.min(Math.log2(longest / shortest), 5) : 5;
+    }
+    return cost / quads.length;
+  }
+
+  // Новое ребро между точками, которые уже соединены, дало бы лишний стык
+  const joined = (a, b) => a.id !== undefined && b.id !== undefined && edges.has(edgeKey(a, b));
+
+  function bestHoleGrid(loop, normal) {
+    const half = loop.length / 2;
+    const step = Math.max(1, Math.round(loop.length / 32)); // на больших кольцах перебираем не всё
+    let best = null;
+    for (let cols = 1; cols < half; cols += cols < 2 ? 1 : step) {
+      for (let shift = 0; shift < half; shift += step) {
+        const rows = half - cols;
+        const grid = holeGrid(loop, shift, cols, rows);
+        if ((cols === 1 || rows === 1) && half > 2) {
+          // Полоска без внутренних точек: её поперечные рёбра идут от края к краю
+          const crossing = grid.quads.slice(1).some(q => rows === 1 ? joined(q[0], q[3]) : joined(q[0], q[1]));
+          if (crossing) continue;
+        }
+        const cost = gridCost(grid.quads, normal);
+        if (!best || cost < best.cost) best = { ...grid, cost };
+      }
+    }
+    return best;
+  }
+
+  // Дырку с углом внутрь (буквой Г) одна сетка не закроет ровно: режем её от этого угла на две
+  function planEvenHole(loop, normal, depth) {
+    const n = loop.length;
+    const grid = bestHoleGrid(loop, normal);
+    let best = grid && { cost: grid.cost, polygons: grid.quads, inner: grid.inner };
+    if (!depth || n < 6 || n > 48 || best?.cost < 1) return best;
+    const e1 = new THREE.Vector3();
+    const e2 = new THREE.Vector3();
+    for (let i = 0; i < n; i++) {
+      const corner = loop[i];
+      e1.subVectors(loop[(i + 1) % n].position, corner.position);
+      e2.subVectors(loop[(i + n - 1) % n].position, corner.position);
+      const lengths = e1.length() * e2.length() || 1;
+      const sine = e1.cross(e2).dot(normal) / lengths;
+      if (sine > -0.3) continue; // нужен заметный угол внутрь
+      // Из чётного кольца хорда через нечётный шаг даёт два чётных
+      const ends = [];
+      for (let step = 3; step <= n - 3; step += 2) {
+        const end = loop[(i + step) % n];
+        if (!joined(corner, end)) ends.push({ step, far: corner.position.distanceTo(end.position) });
+      }
+      ends.sort((a, b) => a.far - b.far);
+      for (const { step } of ends.slice(0, 3)) {
+        const turned = [...loop.slice(i), ...loop.slice(0, i)];
+        const a = planEvenHole(turned.slice(0, step + 1), normal, depth - 1);
+        const b = planEvenHole([...turned.slice(step), turned[0]], normal, depth - 1);
+        if (!a || !b) continue;
+        const polygons = [...a.polygons, ...b.polygons];
+        const cost = (a.cost * a.polygons.length + b.cost * b.polygons.length) / polygons.length;
+        if (!best || cost < best.cost) best = { cost, polygons, inner: [...a.inner, ...b.inner] };
+      }
+    }
+    return best;
+  }
+
+  // Чем закрыть кольцо: квадами, а при нечётном числе точек ещё одним треугольником в самом остром углу
+  function planHole(loop) {
+    const normal = polygonAreaVector(loop).normalize();
+    if (loop.length === 3) return { polygons: [loop], inner: [] };
+    if (loop.length % 2 === 0) return planEvenHole(loop, normal, 3);
+    const n = loop.length;
+    const e1 = new THREE.Vector3();
+    const e2 = new THREE.Vector3();
+    const ears = loop.map((point, i) => {
+      const before = loop[(i + n - 1) % n];
+      const after = loop[(i + 1) % n];
+      e1.subVectors(after.position, point.position);
+      e2.subVectors(before.position, point.position);
+      const angle = e1.angleTo(e2);
+      const convex = e1.cross(e2).dot(normal) > 0;
+      return { i, tri: [before, point, after], angle: convex ? angle : 10 - angle, taken: joined(before, after) };
+    }).filter(ear => !ear.taken).sort((a, b) => a.angle - b.angle).slice(0, 3);
+    let best = null;
+    for (const { i, tri } of ears) {
+      const rest = planEvenHole(loop.filter((_, k) => k !== i), normal, 2);
+      if (rest && (!best || rest.cost < best.cost)) best = { ...rest, polygons: [tri, ...rest.polygons] };
+    }
+    return best;
+  }
+
+  // Кладём заплатку на модель. Если хоть одной точке там не место (торец трубы), оставляем ровной.
+  function snapPatch(inner, loop) {
+    if (!snapEnabled || !highPolyMeshes.length || !inner.length) return;
+    const normal = polygonAreaVector(loop).normalize();
+    const center = polygonCenter(loop);
+    const reach = Math.max(...loop.map(point => point.position.distanceTo(center))) * 0.7;
+    const hits = inner.map(({ position }) => nearestOnSurface(position));
+    if (hits.every(hit => hit.distance <= reach && hit.normal.dot(normal) > 0.3)) {
+      inner.forEach((point, i) => point.position.copy(hits[i].point));
+    }
+  }
+
+  function fillHoleAt(event) {
+    if (isMeshStale()) syncTopology();
+    const { x, y } = screenPoint(event);
+    const edge = findEdgeAtScreen(x, y, 32, true);
+    if (!edge) {
+      alert('Коснись оранжевого края дырки.');
+      return;
+    }
+    const hole = findHole(edge);
+    if (!hole) {
+      alert('Этот край не замыкается в кольцо, закрывать нечего.');
+      return;
+    }
+    const { loop, agreed } = hole;
+    if (loop.length > MAX_HOLE) {
+      alert(`В контуре ${loop.length} точек, это слишком много для одной заплатки. Сначала перекрой дырку парой граней.`);
+      return;
+    }
+    if (agreed && isOuterBorder(loop)) {
+      alert('Это внешний край сетки, а не дырка.');
+      return;
+    }
+    const plan = planHole(loop);
+    if (!plan) {
+      alert('Не получилось закрыть эту дырку. Перекрой её сначала одной гранью.');
+      return;
+    }
+    snapPatch(plan.inner, loop);
+    pushUndo();
+    const real = new Map(plan.inner.map(draft => [draft, createPoint(draft.position)]));
+    for (const polygon of plan.polygons) {
+      const pts = polygon.map(point => real.get(point) || point);
+      const oriented = agreed ? pts : orientPoints(pts);
+      createFace(oriented);
+      addPolygonEdges(oriented);
+    }
+    setSelection([]);
+  }
+
   function setBorders(on) {
     if (showBorders === on) return;
     showBorders = on;
@@ -1646,6 +1901,7 @@
     setToggle('bordersBtn', showBorders, `Открытые края: ${showBorders ? 'вкл' : 'выкл'}`);
     setToggle('facesBtn', faceSelectMode, `Выделять полигоны: ${faceSelectMode ? 'ВКЛ' : 'выкл'}`);
     setToggle('lassoThroughBtn', lassoThrough, `Лассо насквозь: ${lassoThrough ? 'вкл' : 'выкл'}`);
+    setToggle('fillBtn', fillMode, `Закрыть дырку: ${fillMode ? 'ВКЛ' : 'выкл'}`);
     $('faceTools').hidden = !faceSelectMode;
     setToggle('knifeBtn', knifeMode, knifeMode ? 'Нож: ВКЛ' : 'Нож: выкл');
     setToggle('ringLoopBtn', ringLoopMode);
@@ -1664,6 +1920,8 @@
     knifeMode = tool === 'knife';
     ringLoopMode = tool === 'ring';
     faceSelectMode = tool === 'faces';
+    fillMode = tool === 'fill';
+    if (fillMode) setBorders(true);
     if (faceSelectMode) setSelection([]);
     else setFaceSelection([]);
     ringFirstStroke = null;
@@ -2036,6 +2294,12 @@
       const point = surfacePointFromEvent(event);
       if (point) beginGesture(event, { type: 'ring', first: point, last: point });
       else alert('Начинай штрих на поверхности модели.');
+      return;
+    }
+
+    if (fillMode) {
+      beginGesture(event, { type: 'none' });
+      fillHoleAt(event);
       return;
     }
 
@@ -4733,6 +4997,7 @@
   onClick('clearFacesBtn', () => setFaceSelection([]));
   onClick('lassoThroughBtn', () => { lassoThrough = !lassoThrough; syncModeButtons(); });
   onClick('stitchBtn', stitchBorders);
+  onClick('fillBtn', () => setTool(fillMode ? null : 'fill'));
   onClick('copyBtn', copyOBJ);
 
   onClick('modelSolidBtn', () => {
