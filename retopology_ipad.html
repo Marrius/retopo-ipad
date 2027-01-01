@@ -234,6 +234,7 @@
     <b>Правка лоуполи.</b> «Выделять полигоны»: веди по сетке — кисть, с выделенного полигона — ластик, с пустого места — лассо. Удали кусок, тяни новые грани от оранжевого края, в конце «Сшить края»<br>
     <b>Дырка.</b> Включи «Закрыть дырку» и коснись её оранжевого края<br>
     Оранжевое ребро — открытый край, красное — лишняя грань на стыке. Тянутся только открытые края<br>
+    <b>Модель с костями.</b> Открывай GLB: «Экспорт GLB» вернёт её с костями, анимациями и текстурой<br>
     Цвет: зелёный — нормаль совпадает с хайполи; красный — направлена против неё. Кнопка согласует соседей и при необходимости переворачивает всю сетку целиком. Нож режет только видимую грань. | Кольцевой луп: два поперечных штриха | Ctrl/Cmd+Z — Undo
   </div>
   </div>
@@ -430,6 +431,7 @@
   let fillMode = false;       // касание открытого края закрывает дырку
   let lassoThrough = false;   // лассо берёт и обратную сторону
   let meshFileName = '';      // имя загруженной лоуполи; пусто, если сетка построена с нуля
+  let sourceModel = null;     // исходный GLB лоуполи: кости, анимации, развёртка и материалы берутся из него
   let surfaceIsLowPoly = false; // поверхностью служит копия самой загруженной лоуполи
   let knifeMode = false;
   let ringLoopMode = false;
@@ -1096,8 +1098,9 @@
     pts.forEach((point, i) => addEdge(point, pts[(i + 1) % pts.length]));
   }
 
-  function createFace(pts) {
-    const face = { points: [...pts], tris: [], color: COLOR.faceBroken };
+  // src: какие вершины исходного GLB стоят в углах грани, { loop, corners }
+  function createFace(pts, src = null) {
+    const face = { points: [...pts], tris: [], color: COLOR.faceBroken, src };
     faces.push(face);
     refreshFace(face);
     topologyChanged();
@@ -1295,6 +1298,7 @@
     weldTargets = [];
     selectedFaces = new Set();
     meshFileName = '';
+    sourceModel = null;
     topologyChanged();
   }
 
@@ -1327,13 +1331,15 @@
       edges: [...edges.values()],
       faces: [...faces],
       loops: faces.map(face => face.points),
-      meshFileName
+      meshFileName,
+      sourceModel
     };
   }
 
   function restoreHistory(snapshot) {
     clearTopology();
     meshFileName = snapshot.meshFileName;
+    sourceModel = snapshot.sourceModel;
     const moved = new Set();
     const old = new THREE.Vector3();
     snapshot.points.forEach((point, i) => {
@@ -1404,6 +1410,7 @@
     $('faceBtn').disabled = n !== 3 && n !== 4; // не прячем, чтобы «Отменить» под ней не прыгала
     show('flipBtn', getSelectedFaces().length > 0);
     show('deleteBtn', n > 0);
+    $('exportGlbBtn').textContent = sourceModel?.label || 'Экспорт топологии GLB';
     const count = selectedFaces.size;
     $('deleteFacesBtn').textContent = count ? `Удалить полигоны: ${count}` : 'Удалить полигоны';
     for (const id of ['deleteFacesBtn', 'growFacesBtn', 'clearFacesBtn']) $(id).disabled = !count;
@@ -2215,8 +2222,8 @@
       return side;
     };
     removeFace(face);
-    createFace(walk(ia, ib));
-    createFace(walk(ib, ia));
+    createFace(walk(ia, ib), face.src);
+    createFace(walk(ib, ia), face.src);
     addEdge(cutA, cutB);
     setSelection([]);
   }
@@ -4448,6 +4455,7 @@
   }
 
   // На швах развёртки и нормалей вершины в файле раздвоены. Сливаем совпадающие, иначе сетка порвана.
+  // corners — номера исходных вершин в углах каждой грани: по ним находится развёртка и привязка к костям.
   function weldVertices({ positions, polygons }) {
     const box = new THREE.Box3();
     const v = new THREE.Vector3();
@@ -4480,23 +4488,29 @@
 
     const seen = new Set();
     const clean = [];
+    const corners = [];
     for (const polygon of polygons) {
       const ids = polygon.map(i => map[i]);
       if (ids.includes(undefined)) throw new Error('В файле есть грань с несуществующей вершиной.');
-      const loop = ids.filter((id, i) => id !== ids[(i + 1) % ids.length]);
+      const keep = ids.map((id, i) => i).filter(i => ids[i] !== ids[(i + 1) % ids.length]);
+      const loop = keep.map(i => ids[i]);
       if (loop.length < 3 || new Set(loop).size !== loop.length) continue;
-      const name = [...loop].sort((a, b) => a - b).join();
+      // Повтор — те же точки в том же порядке. Изнанка двусторонней ткани сюда не попадает.
+      const first = loop.indexOf(Math.min(...loop));
+      const name = [...loop.slice(first), ...loop.slice(0, first)].join();
       if (seen.has(name)) continue;
       seen.add(name);
       clean.push(loop);
+      corners.push(keep.map(i => polygon[i]));
     }
-    return { positions: welded, polygons: clean };
+    return { positions: welded, polygons: clean, corners };
   }
 
   // Собираем пары треугольников обратно в квады.
   // Программы пишут половинки квада подряд и одинаково повёрнутыми: если почти весь файл такой,
   // восстанавливаем ровно те квады, что были. Иначе подбираем пары по форме, как «Tris to Quads».
-  function mergeToQuads(positions, tris, anyOrder) {
+  // sameCorner запрещает склейку через шов развёртки: у квада в каждом углу одна исходная вершина.
+  function mergeToQuads(positions, tris, sources, anyOrder, sameCorner = () => true) {
     const vectors = positions.map(p => new THREE.Vector3(...p));
     const normals = tris.map(([a, b, c]) => new THREE.Vector3()
       .subVectors(vectors[b], vectors[a]).cross(new THREE.Vector3().subVectors(vectors[c], vectors[a])).normalize());
@@ -4506,8 +4520,11 @@
       for (let i = 0; i < 3; i++) {
         for (let j = 0; j < 3; j++) {
           if (tris[s][i] !== tris[t][(j + 1) % 3] || tris[s][(i + 1) % 3] !== tris[t][j]) continue;
-          const quad = [tris[s][i], tris[t][(j + 2) % 3], tris[s][(i + 1) % 3], tris[s][(i + 2) % 3]];
-          return new Set(quad).size === 4 ? { quad, kind: i * 3 + j } : null;
+          const pick = list => [list[s][i], list[t][(j + 2) % 3], list[s][(i + 1) % 3], list[s][(i + 2) % 3]];
+          if (!sameCorner(sources[s][i], sources[t][(j + 1) % 3]) ||
+            !sameCorner(sources[s][(i + 1) % 3], sources[t][j])) return null;
+          const quad = pick(tris);
+          return new Set(quad).size === 4 ? { quad, corners: pick(sources), kind: i * 3 + j } : null;
         }
       }
       return null;
@@ -4533,15 +4550,19 @@
       return bend < 80 && off < 75 ? pair : null;
     });
     const walk = kind => {
-      const result = [];
+      const result = { polygons: [], corners: [] };
       let quads = 0;
       for (let i = 0; i < tris.length; i++) {
         const pair = pairs[i];
         if (pair && (kind === null || pair.kind === kind)) {
-          result.push(pair.quad);
+          result.polygons.push(pair.quad);
+          result.corners.push(pair.corners);
           quads++;
           i++;
-        } else result.push(tris[i]);
+        } else {
+          result.polygons.push(tris[i]);
+          result.corners.push(sources[i]);
+        }
       }
       return { result, share: quads * 2 / tris.length };
     };
@@ -4563,18 +4584,656 @@
       const pair = join(s, t);
       if (!pair) return;
       const { bend, skew: off } = check(s, t, pair.quad);
-      if (bend <= 40 && off <= 50) candidates.push({ s, t, quad: pair.quad, cost: off + bend });
+      if (bend <= 40 && off <= 50) candidates.push({ s, t, ...pair, cost: off + bend });
     }));
     candidates.sort((a, b) => a.cost - b.cost);
     const used = new Set();
-    const result = [];
-    for (const { s, t, quad } of candidates) {
+    const result = { polygons: [], corners: [] };
+    for (const { s, t, quad, corners } of candidates) {
       if (used.has(s) || used.has(t)) continue;
       used.add(s).add(t);
-      result.push(quad);
+      result.polygons.push(quad);
+      result.corners.push(corners);
     }
-    tris.forEach((tri, t) => { if (!used.has(t)) result.push(tri); });
+    tris.forEach((tri, t) => {
+      if (used.has(t)) return;
+      result.polygons.push(tri);
+      result.corners.push(sources[t]);
+    });
     return result;
+  }
+
+  // ===== Исходный GLB: кости, анимации, развёртка, материалы =====
+  // Файл не пересобираем: three переименовал бы кости, и анимации в игре их бы не нашли.
+  // В исходных байтах заменяются только вершины и треугольники тех частей, которые правили.
+  const GL_ARRAY = {
+    5120: Int8Array, 5121: Uint8Array, 5122: Int16Array, 5123: Uint16Array, 5125: Uint32Array, 5126: Float32Array
+  };
+  const GL_TYPE = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT2: 4, MAT3: 9, MAT4: 16 };
+  const GL_MAX = { 5120: 127, 5121: 255, 5122: 32767, 5123: 65535 };
+
+  function parseGlb(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (bytes.length < 20 || view.getUint32(0, true) !== 0x46546c67 || view.getUint32(4, true) !== 2) return null;
+    let json = null;
+    let bin = null;
+    for (let at = 12; at + 8 <= bytes.length;) {
+      const length = view.getUint32(at, true);
+      const type = view.getUint32(at + 4, true);
+      const chunk = bytes.subarray(at + 8, at + 8 + length);
+      if (type === 0x4e4f534a) json = JSON.parse(new TextDecoder().decode(chunk));
+      else if (type === 0x004e4942 && !bin) bin = chunk;
+      at += 8 + length;
+    }
+    return json && bin ? { json, bin } : null;
+  }
+
+  // Данные без промежутков, в исходном типе чисел
+  function readAccessor({ json, bin }, id) {
+    const { bufferView, byteOffset = 0, componentType, count, type, normalized = false, sparse } = json.accessors[id];
+    const size = GL_TYPE[type];
+    const Type = GL_ARRAY[componentType];
+    const array = new Type(count * size);
+    const copy = (viewId, offset, total, width, Kind, put) => {
+      const { byteOffset: start = 0, byteStride } = json.bufferViews[viewId];
+      const row = width * Kind.BYTES_PER_ELEMENT;
+      for (let i = 0; i < total; i++) {
+        const from = bin.byteOffset + start + offset + i * (byteStride || row);
+        put(i, new Kind(bin.buffer.slice(from, from + row)));
+      }
+    };
+    if (bufferView !== undefined) copy(bufferView, byteOffset, count, size, Type, (i, row) => array.set(row, i * size));
+    if (sparse) {
+      const ids = [];
+      copy(sparse.indices.bufferView, sparse.indices.byteOffset || 0, sparse.count, 1,
+        GL_ARRAY[sparse.indices.componentType], (i, row) => ids.push(row[0]));
+      copy(sparse.values.bufferView, sparse.values.byteOffset || 0, sparse.count, size, Type,
+        (i, row) => array.set(row, ids[i] * size));
+    }
+    return { array, size, type, componentType, normalized, count };
+  }
+
+  // Целые числа в файле могут означать доли единицы
+  const realValue = ({ array, componentType, normalized }, i) =>
+    normalized && GL_MAX[componentType] ? Math.max(array[i] / GL_MAX[componentType], -1) : array[i];
+
+  // Где стоит каждый узел сцены
+  function nodeMatrices({ nodes = [], scenes = [], scene = 0 }) {
+    const result = new Map();
+    const visit = (id, parent) => {
+      const { matrix, translation = [0, 0, 0], rotation = [0, 0, 0, 1], scale = [1, 1, 1], children = [] } = nodes[id];
+      const local = new THREE.Matrix4();
+      if (matrix) local.fromArray(matrix);
+      else {
+        local.compose(new THREE.Vector3(...translation), new THREE.Quaternion(...rotation), new THREE.Vector3(...scale));
+      }
+      result.set(id, local.premultiply(parent));
+      for (const child of children) visit(child, local);
+    };
+    for (const id of scenes[scene]?.nodes || []) visit(id, new THREE.Matrix4());
+    return result;
+  }
+
+  // Разбор файла для правки; null — если его устройство нам не подходит и он откроется как обычная сетка
+  function readSource(bytes) {
+    const file = parseGlb(bytes);
+    if (!file) return null;
+    const { json } = file;
+    if (json.nodes?.some(node => node.extras?.retopProject)) {
+      throw new Error('Это сохранённый проект. Открой его кнопкой «Открыть проект GLB».');
+    }
+    const packed = ['KHR_draco_mesh_compression', 'EXT_meshopt_compression', 'KHR_meshopt_compression'];
+    if (json.buffers?.length !== 1 || json.buffers[0].uri ||
+      json.extensionsUsed?.some(name => packed.includes(name))) return null;
+
+    const world = nodeMatrices(json);
+    const source = { bytes, ...file, prims: [], data: { positions: [], polygons: [], triangulated: true } };
+    const { positions, polygons } = source.data;
+    const usedMeshes = new Set();
+    for (const [id, matrix] of world) {
+      const { mesh, skin } = json.nodes[id];
+      if (mesh === undefined) continue;
+      if (usedMeshes.has(mesh)) return null; // одна сетка в двух местах: правка одной изменила бы обе
+      usedMeshes.add(mesh);
+      // Сетка с костями показывается в позе привязки: так положение точки однозначно переводится обратно
+      let place = matrix;
+      if (skin !== undefined) {
+        const { joints, inverseBindMatrices } = json.skins[skin];
+        place = (world.get(joints[0]) || new THREE.Matrix4()).clone();
+        if (inverseBindMatrices !== undefined) {
+          place.multiply(new THREE.Matrix4().fromArray(readAccessor(file, inverseBindMatrices).array));
+        }
+      }
+      const flip = place.determinant() < 0;
+      json.meshes[mesh].primitives.forEach((primitive, index) => {
+        if ((primitive.mode ?? 4) !== 4 || primitive.attributes.POSITION === undefined) return;
+        const attributes = {};
+        for (const [name, accessor] of Object.entries(primitive.attributes)) attributes[name] = readAccessor(file, accessor);
+        const { count } = attributes.POSITION;
+        const prim = {
+          mesh, index, flip, count, attributes, place,
+          inverse: place.clone().invert(),
+          base: positions.length,
+          targets: (primitive.targets || []).map(target => Object.fromEntries(
+            Object.entries(target).map(([name, accessor]) => [name, readAccessor(file, accessor)]))),
+          tris: [],
+          faceCount: 0
+        };
+        const v = new THREE.Vector3();
+        for (let i = 0; i < count; i++) positions.push(rawPosition(prim, i, v).applyMatrix4(place).toArray());
+        const ids = primitive.indices === undefined
+          ? Array.from({ length: count }, (_, i) => i) : readAccessor(file, primitive.indices).array;
+        for (let i = 0; i + 2 < ids.length; i += 3) {
+          const tri = flip ? [ids[i], ids[i + 2], ids[i + 1]] : [ids[i], ids[i + 1], ids[i + 2]];
+          prim.tris.push(tri);
+          polygons.push(tri.map(k => prim.base + k));
+        }
+        source.prims.push(prim);
+      });
+    }
+    if (!polygons.length) return null;
+    const has = name => source.prims.some(prim => prim.attributes[name]);
+    source.label = json.skins?.length ? 'Экспорт GLB с костями'
+      : has('TEXCOORD_0') ? 'Экспорт GLB с развёрткой' : 'Экспорт GLB';
+    return source;
+  }
+
+  const rawPosition = ({ attributes: { POSITION } }, i, out) => out.set(
+    realValue(POSITION, i * 3), realValue(POSITION, i * 3 + 1), realValue(POSITION, i * 3 + 2));
+
+  // Сквозной номер вершины -> часть модели и номер вершины в ней
+  function findCorner({ prims }, corner) {
+    const prim = prims.findLast(item => item.base <= corner);
+    return { prim, vertex: corner - prim.base };
+  }
+
+  function sameVertexUV({ attributes: { TEXCOORD_0: uv } }, a, b) {
+    return a === b || !uv || (uv.array[a * 2] === uv.array[b * 2] && uv.array[a * 2 + 1] === uv.array[b * 2 + 1]);
+  }
+
+  const sameSourceCorner = source => (a, b) => {
+    if (a === b) return true;
+    const first = findCorner(source, a);
+    const second = findCorner(source, b);
+    return first.prim === second.prim && sameVertexUV(first.prim, first.vertex, second.vertex);
+  };
+
+  function linkFace(source, face, corners) {
+    face.src = { loop: face.points, corners };
+    findCorner(source, corners[0]).prim.faceCount++;
+    face.points.forEach((point, i) => {
+      point.home ??= point.position.clone();
+      point.sources ??= [];
+      if (!point.sources.includes(corners[i])) point.sources.push(corners[i]);
+    });
+  }
+
+  // ----- Старая поверхность: откуда новые грани берут развёртку и привязку -----
+  function surfaceTree(source, prim, tris) {
+    const geometry = new THREE.BufferGeometry();
+    const array = new Float32Array(tris.length * 9);
+    tris.forEach((tri, t) => tri.forEach((v, k) => array.set(source.data.positions[prim.base + v], t * 9 + k * 3)));
+    geometry.setAttribute('position', new THREE.BufferAttribute(array, 3));
+    geometry.setIndex(new THREE.BufferAttribute(Uint32Array.from({ length: tris.length * 3 }, (_, i) => i), 1));
+    return { bvh: new MeshBVH(geometry), index: geometry.index, tris };
+  }
+
+  // Ближайшее место на всей части: номер треугольника, его вершины и доли углов
+  function projectToTree(source, prim, { bvh, index, tris }, position) {
+    const hit = bvh.closestPointToPoint(position, {});
+    const id = Math.floor(index.getX(hit.faceIndex * 3) / 3);
+    const shape = new THREE.Triangle(...tris[id].map(v => new THREE.Vector3(...source.data.positions[prim.base + v])));
+    return { id, tri: tris[id], weights: cornerShares(shape, hit.point), distance: hit.distance };
+  }
+
+  // rep — одна вершина вместо всех совпадающих по месту и UV: по ней видно, какие треугольники
+  // на развёртке соседи, а между какими проходит шов
+  function preparePrim(source, prim) {
+    if (prim.tree) return;
+    const uv = prim.attributes.TEXCOORD_0?.array;
+    const same = new Map();
+    prim.rep = Array.from({ length: prim.count }, (_, i) => {
+      const key = `${source.data.positions[prim.base + i]}|${uv ? `${uv[i * 2]}|${uv[i * 2 + 1]}` : ''}`;
+      if (!same.has(key)) same.set(key, i);
+      return same.get(key);
+    });
+    prim.around = new Map();
+    prim.tris.forEach((tri, t) => {
+      for (const v of tri) {
+        const list = prim.around.get(prim.rep[v]);
+        if (list) list.push(t);
+        else prim.around.set(prim.rep[v], [t]);
+      }
+    });
+    prim.tree = surfaceTree(source, prim, prim.tris);
+  }
+
+  // Кусок старой поверхности под новой гранью. Расходимся от её середины и шов развёртки не пересекаем,
+  // иначе один угол взял бы цвет с другого конца текстуры.
+  function regionUnder(source, prim, face, start) {
+    const center = polygonCenter(face.points);
+    const corner = v => new THREE.Vector3(...source.data.positions[prim.base + v]);
+    const shape = new THREE.Triangle();
+    const closest = new THREE.Vector3();
+    const measure = t => shape.set(...prim.tris[t].map(corner)).closestPointToPoint(center, closest).distanceTo(center);
+    const reach = Math.max(...face.points.map(point => point.position.distanceTo(center))) * 1.3 + measure(start);
+    const region = [start];
+    const seen = new Set(region);
+    for (let q = 0; q < region.length; q++) {
+      for (const v of prim.tris[region[q]]) {
+        for (const t of prim.around.get(prim.rep[v])) {
+          if (seen.has(t)) continue;
+          seen.add(t);
+          if (measure(t) <= reach) region.push(t);
+        }
+      }
+    }
+    return { tris: region.map(t => prim.tris[t]), corner };
+  }
+
+  // Место точки на этом куске: { tri, weights } — треугольник и доли его углов
+  function placeOnRegion({ tris, corner }, position) {
+    const shape = new THREE.Triangle();
+    const closest = new THREE.Vector3();
+    let best = null;
+    for (const tri of tris) {
+      shape.set(...tri.map(corner)).closestPointToPoint(position, closest);
+      const distance = closest.distanceTo(position);
+      if (best && distance >= best.distance) continue;
+      best = { tri, distance, weights: cornerShares(shape, closest) };
+    }
+    return best;
+  }
+
+  function cornerShares({ a, b, c }, point) {
+    const bary = THREE.Triangle.getBarycoord(point, a, b, c, new THREE.Vector3());
+    const weights = bary ? bary.toArray().map(w => Math.max(w, 0)) : [1, 0, 0];
+    const sum = weights[0] + weights[1] + weights[2];
+    return weights.map(w => w / sum);
+  }
+
+  // Какой части модели принадлежит каждая грань
+  function assignFaces(source) {
+    const owner = new Map();
+    const fresh = [];
+    for (const face of faces) {
+      const known = face.src && findCorner(source, face.src.corners[0]);
+      if (known) owner.set(face, known.prim);
+      else fresh.push(face);
+    }
+    if (!fresh.length) return owner;
+
+    // Новый кусок целиком относится к тем частям, к которым пришит
+    const byPoint = new Map();
+    for (const face of faces) {
+      for (const point of face.points) {
+        if (!byPoint.has(point)) byPoint.set(point, []);
+        byPoint.get(point).push(face);
+      }
+    }
+    const seen = new Set();
+    for (const root of fresh) {
+      if (seen.has(root)) continue;
+      seen.add(root);
+      const patch = [root];
+      const near = new Set();
+      for (let q = 0; q < patch.length; q++) {
+        for (const point of patch[q].points) {
+          for (const face of byPoint.get(point)) {
+            if (face.src) near.add(owner.get(face));
+            else if (!seen.has(face)) {
+              seen.add(face);
+              patch.push(face);
+            }
+          }
+        }
+      }
+      const options = near.size ? [...near] : source.prims.filter(prim => prim.tris.length);
+      options.forEach(prim => preparePrim(source, prim));
+      for (const face of patch) {
+        const center = polygonCenter(face.points);
+        let best = null;
+        for (const prim of options) {
+          const { distance } = projectToTree(source, prim, prim.tree, center);
+          if (!best || distance < best.distance) best = { prim, distance };
+        }
+        owner.set(face, best.prim);
+      }
+    }
+    return owner;
+  }
+
+  // ----- Запись -----
+  function writeSource(source) {
+    const json = structuredClone(source.json);
+    const chunks = [source.bin];
+    let length = source.bin.length;
+    const addView = (array, target, byteStride) => {
+      const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
+      const pad = (4 - length % 4) % 4;
+      if (pad) chunks.push(new Uint8Array(pad));
+      length += pad;
+      json.bufferViews.push({ buffer: 0, byteOffset: length, byteLength: bytes.length, target, ...(byteStride && { byteStride }) });
+      chunks.push(bytes);
+      length += bytes.length;
+      return json.bufferViews.length - 1;
+    };
+    const addAccessor = ({ array, size, type, componentType, normalized }, bounds) => {
+      const Type = GL_ARRAY[componentType];
+      const count = array.length / size;
+      // Каждая вершина в файле обязана начинаться с адреса, кратного четырём байтам
+      const width = Math.ceil(size * Type.BYTES_PER_ELEMENT / 4) * 4 / Type.BYTES_PER_ELEMENT;
+      let data = array;
+      if (width !== size) {
+        data = new Type(count * width);
+        for (let i = 0; i < count; i++) data.set(array.subarray(i * size, (i + 1) * size), i * width);
+      }
+      const accessor = {
+        bufferView: addView(data, 34962, width !== size ? width * Type.BYTES_PER_ELEMENT : 0),
+        componentType, count, type, ...(normalized && { normalized })
+      };
+      if (bounds) {
+        accessor.min = Array(size).fill(Infinity);
+        accessor.max = Array(size).fill(-Infinity);
+        array.forEach((value, i) => {
+          accessor.min[i % size] = Math.min(accessor.min[i % size], value);
+          accessor.max[i % size] = Math.max(accessor.max[i % size], value);
+        });
+      }
+      return json.accessors.push(accessor) - 1;
+    };
+
+    const owner = assignFaces(source);
+    const moved = point => !point.home || point.position.distanceTo(point.home) > modelSize * 3e-6;
+    const intact = face => face.src?.loop === face.points && !face.points.some(moved);
+    const groups = new Map(source.prims.map(prim => [prim, []]));
+    for (const [face, prim] of owner) if (face.tris.length) groups.get(prim).push(face);
+
+    // Нормали пересчитываем только там, где форма изменилась; остальные остаются авторскими
+    const dirty = new Map();
+    for (const face of faces) if (!intact(face)) for (const point of face.points) dirty.set(point, new THREE.Vector3());
+    const area = new THREE.Vector3();
+    if (dirty.size) {
+      for (const face of faces) {
+        if (!face.points.some(point => dirty.has(point))) continue;
+        polygonAreaVector(face.points, area);
+        for (const point of face.points) dirty.get(point)?.add(area);
+      }
+    }
+
+    for (const [prim, list] of groups) {
+      // Ничего не тронули: оставляем эту часть файла как была
+      if (list.length === prim.faceCount && !list.some(face => face.points.some(point => dirty.has(point)))) continue;
+      const { vertices, indices } = collectVertices(source, prim, list);
+      const built = buildAttributes(source, prim, vertices, dirty, moved);
+      const primitive = json.meshes[prim.mesh].primitives[prim.index];
+      primitive.attributes = Object.fromEntries(Object.entries(built.attributes)
+        .map(([name, data]) => [name, addAccessor(data, name === 'POSITION')]));
+      if (primitive.targets) {
+        primitive.targets = built.targets.map(target => Object.fromEntries(Object.entries(target)
+          .map(([name, data]) => [name, addAccessor(data, name === 'POSITION')])));
+      }
+      const wide = vertices.length > 65534;
+      const array = wide ? new Uint32Array(indices) : new Uint16Array(indices);
+      primitive.indices = json.accessors.push({
+        bufferView: addView(array, 34963), componentType: wide ? 5125 : 5123, count: array.length, type: 'SCALAR'
+      }) - 1;
+    }
+
+    const bin = new Uint8Array(length);
+    let at = 0;
+    for (const chunk of chunks) {
+      bin.set(chunk, at);
+      at += chunk.length;
+    }
+    return packGlb(dropUnused(json, bin));
+  }
+
+  // Вершины одной части: старые берём из файла, новым находим место на старой поверхности
+  function collectVertices(source, prim, list) {
+    const vertices = [];
+    const known = new Map();
+    const indices = [];
+    const uv = prim.attributes.TEXCOORD_0;
+    const add = (key, make) => {
+      if (!known.has(key)) known.set(key, vertices.push(make()) - 1);
+      return known.get(key);
+    };
+    // Вершины этой части, из которых точка получилась при загрузке
+    const origins = point => (point.sources || []).map(corner => corner - prim.base).filter(v => v >= 0 && v < prim.count);
+    const skins = new Map();
+    const skinOf = point => {
+      // Кости зависят только от точки, а не от развёртки, иначе на шве сетка рвалась бы в движении
+      if (!skins.has(point)) {
+        const [own] = origins(point);
+        skins.set(point, own !== undefined ? { tri: [own], weights: [1] }
+          : projectToTree(source, prim, prim.tree, point.position));
+      }
+      return skins.get(point);
+    };
+    for (const face of list) {
+      const corners = face.points.map(point => face.src ? face.src.corners[face.src.loop.indexOf(point)] : undefined);
+      let region = null;
+      if (corners.includes(undefined)) {
+        preparePrim(source, prim);
+        region = regionUnder(source, prim, face, projectToTree(source, prim, prim.tree, polygonCenter(face.points)).id);
+        region.vertices = new Set(region.tris.flat());
+      }
+      const ids = face.points.map((point, i) => {
+        const vertex = corners[i] !== undefined ? corners[i] - prim.base
+          : origins(point).find(v => region.vertices.has(v));
+        if (vertex !== undefined) return add(`v${vertex}`, () => ({ point, vertex }));
+        const place = placeOnRegion(region, point.position);
+        const spot = uv && [0, 1].map(k => place.tri.reduce((sum, id, n) =>
+          sum + place.weights[n] * realValue(uv, id * 2 + k), 0).toFixed(5));
+        return add(`p${point.id}|${spot}`, () => ({ point, skin: skinOf(point), ...place }));
+      });
+      for (const [a, b, c] of face.tris) indices.push(ids[a], ...(prim.flip ? [ids[c], ids[b]] : [ids[b], ids[c]]));
+    }
+    if (!indices.length) { // часть удалили целиком, а пустой сетки в файле быть не может
+      vertices.push({ point: { position: new THREE.Vector3(...source.data.positions[prim.base]), home: null }, vertex: 0 });
+      indices.push(0, 0, 0);
+    }
+    return { vertices, indices };
+  }
+
+  function buildAttributes(source, prim, vertices, dirty, moved) {
+    const v = new THREE.Vector3();
+    const toRaw = new THREE.Matrix3().setFromMatrix4(prim.place).transpose();
+    const floats = ({ size, type }, fill) => {
+      const array = new Float32Array(vertices.length * size);
+      vertices.forEach((vertex, i) => fill(vertex, i, array));
+      return { array, size, type, componentType: 5126, normalized: false };
+    };
+    const mix = (data, { tri, weights }, k) =>
+      tri.reduce((sum, id, n) => sum + weights[n] * realValue(data, id * data.size + k), 0);
+    const real = data => floats(data, (vertex, i, array) => {
+      for (let k = 0; k < data.size; k++) {
+        array[i * data.size + k] = vertex.vertex !== undefined
+          ? realValue(data, vertex.vertex * data.size + k) : mix(data, vertex, k);
+      }
+    });
+    // Цвета и UV остаются в том же типе чисел, что и в файле
+    const native = data => {
+      const { array: from, size, componentType } = data;
+      const array = new GL_ARRAY[componentType](vertices.length * size);
+      vertices.forEach(({ vertex, tri, weights }, i) => {
+        for (let k = 0; k < size; k++) {
+          const value = vertex !== undefined ? from[vertex * size + k]
+            : tri.reduce((sum, id, n) => sum + weights[n] * from[id * size + k], 0);
+          array[i * size + k] = componentType === 5126 ? value : Math.round(value);
+        }
+      });
+      return { ...data, array };
+    };
+
+    const attributes = {};
+    for (const [name, data] of Object.entries(prim.attributes)) {
+      if (/^(JOINTS|WEIGHTS)_/.test(name) || name === 'TANGENT') continue; // касательные программы посчитают сами
+      if (name === 'POSITION') {
+        attributes[name] = floats(data, ({ point, vertex }, i, array) => {
+          if (vertex !== undefined && !moved(point)) rawPosition(prim, vertex, v);
+          else v.copy(point.position).applyMatrix4(prim.inverse);
+          v.toArray(array, i * 3);
+        });
+      } else if (name === 'NORMAL') {
+        attributes[name] = floats(data, ({ point, vertex }, i, array) => {
+          const sum = dirty.get(point);
+          if (sum?.lengthSq() > 0) v.copy(sum).applyMatrix3(toRaw).normalize();
+          else if (vertex !== undefined) v.set(...[0, 1, 2].map(k => realValue(data, vertex * 3 + k)));
+          else v.set(0, 1, 0);
+          v.toArray(array, i * 3);
+        });
+      } else attributes[name] = native(data);
+    }
+    Object.assign(attributes, buildSkin(prim, vertices));
+    const targets = prim.targets.map(target => Object.fromEntries(Object.entries(target)
+      .filter(([name]) => name !== 'TANGENT').map(([name, data]) => [name, real(data)])));
+    return { attributes, targets };
+  }
+
+  // Новая точка едет за теми же костями, что и место старой поверхности под ней
+  function buildSkin(prim, vertices) {
+    const sets = Object.keys(prim.attributes).filter(name => name.startsWith('JOINTS_')).map(name => name.slice(7));
+    if (!sets.length) return {};
+    const joints = sets.map(set => prim.attributes[`JOINTS_${set}`]);
+    const weights = sets.map(set => prim.attributes[`WEIGHTS_${set}`]);
+    const outJoints = joints.map(data => new GL_ARRAY[data.componentType](vertices.length * 4));
+    const outWeights = sets.map(() => new Float32Array(vertices.length * 4));
+    vertices.forEach((item, i) => {
+      const parts = item.vertex !== undefined ? [[item.vertex, 1]]
+        : item.skin.tri.map((id, n) => [id, item.skin.weights[n]]);
+      const total = new Map();
+      for (const [id, share] of parts) {
+        sets.forEach((_, s) => {
+          for (let k = id * 4; k < id * 4 + 4; k++) {
+            const weight = realValue(weights[s], k) * share;
+            if (weight > 0) total.set(joints[s].array[k], (total.get(joints[s].array[k]) || 0) + weight);
+          }
+        });
+      }
+      const best = [...total].sort((a, b) => b[1] - a[1]).slice(0, sets.length * 4);
+      const sum = best.reduce((acc, [, weight]) => acc + weight, 0) || 1;
+      best.forEach(([joint, weight], k) => {
+        outJoints[k >> 2][i * 4 + k % 4] = joint;
+        outWeights[k >> 2][i * 4 + k % 4] = weight / sum;
+      });
+    });
+    return Object.fromEntries(sets.flatMap((set, s) => [
+      [`JOINTS_${set}`, { ...joints[s], array: outJoints[s] }],
+      [`WEIGHTS_${set}`, { array: outWeights[s], size: 4, type: 'VEC4', componentType: 5126, normalized: false }]
+    ]));
+  }
+
+  // Старые вершины после замены никому не нужны: выбрасываем, чтобы файл не рос от правки к правке
+  function dropUnused(json, bin) {
+    const safe = /^(KHR_(materials_.+|texture_.+|lights_punctual|mesh_quantization)|EXT_texture_.+)$/;
+    if (json.extensionsUsed?.some(name => !safe.test(name))) return { json, bin };
+    const renumber = (list, slots) => {
+      const order = [...new Set(slots.map(([owner, key]) => owner[key]))].sort((a, b) => a - b);
+      const place = new Map(order.map((id, i) => [id, i]));
+      for (const [owner, key] of slots) owner[key] = place.get(owner[key]);
+      return order.map(id => list[id]);
+    };
+    const slots = [];
+    const use = (owner, key) => { if (owner?.[key] !== undefined) slots.push([owner, key]); };
+    for (const { primitives } of json.meshes) {
+      for (const primitive of primitives) {
+        use(primitive, 'indices');
+        for (const group of [primitive.attributes, ...(primitive.targets || [])]) {
+          for (const name of Object.keys(group)) use(group, name);
+        }
+      }
+    }
+    for (const skin of json.skins || []) use(skin, 'inverseBindMatrices');
+    for (const { samplers } of json.animations || []) {
+      for (const sampler of samplers) {
+        use(sampler, 'input');
+        use(sampler, 'output');
+      }
+    }
+    json.accessors = renumber(json.accessors, slots);
+
+    slots.length = 0;
+    for (const accessor of json.accessors) {
+      use(accessor, 'bufferView');
+      use(accessor.sparse?.indices, 'bufferView');
+      use(accessor.sparse?.values, 'bufferView');
+    }
+    for (const image of json.images || []) use(image, 'bufferView');
+    json.bufferViews = renumber(json.bufferViews, slots);
+
+    const parts = [];
+    let length = 0;
+    for (const view of json.bufferViews) {
+      const start = view.byteOffset || 0;
+      parts.push([length, bin.subarray(start, start + view.byteLength)]);
+      view.byteOffset = length;
+      length += Math.ceil(view.byteLength / 4) * 4;
+    }
+    const packed = new Uint8Array(length);
+    for (const [at, part] of parts) packed.set(part, at);
+    return { json, bin: packed };
+  }
+
+  function packGlb({ json, bin }) {
+    json.buffers[0].byteLength = bin.length;
+    const text = new TextEncoder().encode(JSON.stringify(json));
+    const textLength = Math.ceil(text.length / 4) * 4;
+    const binLength = Math.ceil(bin.length / 4) * 4;
+    const out = new Uint8Array(28 + textLength + binLength);
+    const view = new DataView(out.buffer);
+    [0x46546c67, 2, out.length, textLength, 0x4e4f534a].forEach((value, i) => view.setUint32(i * 4, value, true));
+    out.fill(0x20, 20, 20 + textLength);
+    out.set(text, 20);
+    view.setUint32(20 + textLength, binLength, true);
+    view.setUint32(24 + textLength, 0x004e4942, true);
+    out.set(bin, 28 + textLength);
+    return out;
+  }
+
+  // ----- Исходный файл внутри проекта -----
+  function packSource(source) {
+    let text = '';
+    for (let i = 0; i < source.bytes.length; i += 32768) {
+      text += String.fromCharCode(...source.bytes.subarray(i, i + 32768));
+    }
+    return {
+      file: btoa(text),
+      counts: source.prims.map(prim => prim.faceCount),
+      points: points.map(point => point.sources || 0),
+      // Угол без исходной вершины — -1; последним числом идёт любая вершина грани, чтобы знать её остров
+      faces: faces.map(({ src, points: pts }) => src && [
+        ...pts.map(point => src.corners[src.loop.indexOf(point)] ?? -1), src.corners[0]
+      ])
+    };
+  }
+
+  function unpackSource(data, faceCount) {
+    try {
+      const text = atob(data.file);
+      const source = readSource(Uint8Array.from(text, char => char.charCodeAt(0)));
+      if (!source || data.faces.length !== faceCount || data.points.length !== points.length) throw new Error('данные не сошлись');
+      source.prims.forEach((prim, i) => { prim.faceCount = data.counts[i]; });
+      points.forEach((point, i) => {
+        if (!data.points[i]) return;
+        point.sources = data.points[i];
+        point.home = new THREE.Vector3(...source.data.positions[point.sources[0]]);
+      });
+      faces.forEach((face, i) => {
+        const corners = data.faces[i];
+        if (!corners) return;
+        const hint = corners.at(-1);
+        const own = corners.slice(0, -1);
+        face.src = own.includes(-1)
+          ? { loop: [...face.points.filter((_, k) => own[k] >= 0), null], corners: [...own.filter(id => id >= 0), hint] }
+          : { loop: face.points, corners: own };
+      });
+      sourceModel = source;
+    } catch (error) {
+      console.warn(error);
+      alert('Сетка открыта, но кости и развёртку из проекта прочитать не удалось.');
+    }
   }
 
   // Поверхность из самой лоуполи: к ней липнут новые точки, когда хайполи нет
@@ -4605,16 +5264,19 @@
     return size < highSize * 1.5 && high.expandByScalar(highSize * 0.1).containsBox(box);
   }
 
-  function openLowPoly(data, name) {
+  function openLowPoly(data, name, source = null) {
     const limit = data.polygons.reduce((sum, loop) => sum + Math.max(loop.length - 2, 0), 0);
     if (!limit) throw new Error('В файле нет полигонов.');
     if (limit > MAX_EDIT_TRIANGLES) {
       throw new Error(`В файле ${limit} треугольников, это похоже на хайполи. ` +
         'Загрузи её как модель кнопкой выше, а для правки нужна лёгкая сетка, до 16–20 тысяч полигонов.');
     }
-    let { positions, polygons } = weldVertices(data);
+    let { positions, polygons, corners } = weldVertices(data);
     if (!polygons.length) throw new Error('В файле нет целых полигонов.');
-    if (data.triangulated) polygons = mergeToQuads(positions, polygons, /\.fbx$/i.test(name));
+    if (data.triangulated) {
+      ({ polygons, corners } = mergeToQuads(
+        positions, polygons, corners, /\.fbx$/i.test(name), source ? sameSourceCorner(source) : undefined));
+    }
 
     // Вершины без граней выбрасываем: одна забытая вдалеке точка испортила бы масштаб
     const order = [...new Set(polygons.flat())];
@@ -4635,11 +5297,13 @@
       frameModel(box);
     }
     const created = pts.map(p => createPoint(p.position));
-    for (const loop of polygons) {
-      const corners = loop.map(i => created[i]);
-      createFace(corners);
-      addPolygonEdges(corners);
-    }
+    polygons.forEach((loop, k) => {
+      const corner = loop.map(i => created[i]);
+      const face = createFace(corner);
+      addPolygonEdges(corner);
+      if (source) linkFace(source, face, corners[k]);
+    });
+    sourceModel = source;
     meshFileName = name.replace(/\.[^.]*$/, '');
     setBorders(true);
     topologyChanged();
@@ -4657,7 +5321,9 @@
     $('info').textContent = 'Загружаю…';
     await new Promise(resolve => setTimeout(resolve, 50));
     try {
-      if (/\.obj$/i.test(file.name)) openLowPoly(readObjPolygons(await file.text()), file.name);
+      const source = /\.glb$/i.test(file.name) && readSource(new Uint8Array(await file.arrayBuffer()));
+      if (source) openLowPoly(source.data, file.name, source);
+      else if (/\.obj$/i.test(file.name)) openLowPoly(readObjPolygons(await file.text()), file.name);
       else {
         const root = await parseModelFile(file);
         if (!root) throw new Error('В файле не найдена модель.');
@@ -4734,6 +5400,7 @@
     undoStack.length = 0;
     applySnapshot(topology);
     meshFileName = typeof data.meshFileName === 'string' ? data.meshFileName : '';
+    if (data.source) unpackSource(data.source, topology.faces.length);
     forms = projectForms;
     activeForm = forms[data.activeForm] || forms.at(-1) || null;
     selectedNode = null;
@@ -4878,6 +5545,10 @@
       return;
     }
     runBusy(event.currentTarget, 'Сохраняю…', async () => {
+      if (sourceModel) {
+        await saveFile(new Blob([writeSource(sourceModel)], { type: 'model/gltf-binary' }), `${exportName()}.glb`, 'Model');
+        return;
+      }
       const mesh = new THREE.Mesh(buildLowGeometry(), new THREE.MeshStandardMaterial({ color: 0xcccccc, roughness: 0.8 }));
       mesh.name = exportName();
       const result = await new GLTFExporter().parseAsync(mesh, { binary: true });
@@ -4930,6 +5601,7 @@
       activeForm: forms.indexOf(activeForm),
       withoutHighPoly: !highPolyMeshes.length,
       meshFileName,
+      source: sourceModel && packSource(sourceModel),
       modes: {
         appMode, modelSolidMode, multiSelectMode, autoWeldEnabled, extrudeEdgeEnabled,
         snapEnabled, showBorders, surfaceIsLowPoly
