@@ -40,6 +40,7 @@
     #ui [hidden] { display: none; }
     .panel { display: flex; flex-direction: column; gap: 8px; flex: 1 0 auto; }
     #modeTabs, #formSteps { display: flex; gap: 4px; padding: 4px; border-radius: 10px; background: #000a; }
+    #ui #formSteps { display: grid; grid-template-columns: 1fr 1fr; }
     #modeTabs button, #formSteps button { background: transparent; color: #ddd; font-weight: 600; }
     #ui #formSteps button { font-size: 12px; padding: 6px 0; }
     .step { display: flex; flex-direction: column; gap: 8px; }
@@ -52,9 +53,9 @@
     #ui #nodeAutoBtn:disabled { background: #444; color: #ccc; }
     #nodeTools .wide { grid-column: 1 / -1; }
     #nodeTools button.active, #formModelBtn.active, #veinBtn.active, #mirrorBtn.active,
-    #imageMoveBtn.active, #imageTextureBtn.active { background: #1976d2; color: white; }
-    #newFormBtn, #closeFormBtn { background: #388e3c; color: white; font-weight: 600; }
-    #deleteNodeBtn, #deleteFormBtn { background: #b71c1c; color: white; }
+    #imageMoveBtn.active, #imageTextureBtn.active, #branchTopBtn.active { background: #1976d2; color: white; }
+    #newFormBtn, #closeFormBtn, #branchBtn { background: #388e3c; color: white; font-weight: 600; }
+    #deleteNodeBtn, #deleteFormBtn, #removeBranchBtn { background: #b71c1c; color: white; }
     #formGlbBtn, #formObjBtn { background: #1565c0; color: white; font-weight: 600; }
     #formPanel label { color: white; font-size: 13px; }
     #formPanel label span { float: right; opacity: .75; }
@@ -245,6 +246,7 @@
     <button id="step_contour" role="tab" aria-controls="contourStep">Контур</button>
     <button id="step_cuts" role="tab" aria-controls="cutsStep">Разрезы</button>
     <button id="step_bend" role="tab" aria-controls="bendStep">Изгиб</button>
+    <button id="step_branch" role="tab" aria-controls="branchStep">Ветка</button>
   </div>
   <div class="step" id="contourStep" role="tabpanel" aria-labelledby="step_contour">
     <button id="formPlaneBtn">Плоскость: спереди</button>
@@ -306,6 +308,43 @@
     </label>
     <button id="flattenBtn">Выпрямить</button>
   </div>
+  <div class="step" id="branchStep" role="tabpanel" aria-labelledby="step_branch" hidden>
+    <button id="branchBtn">Собрать ветку</button>
+    <div class="step" id="branchTools" hidden>
+      <button id="branchFaceBtn">Смотреть прямо</button>
+      <button id="branchLayoutBtn">Листья: парами</button>
+      <label>Рядов листьев <span id="branchCountValue"></span>
+        <input type="range" id="branchCount" min="1" max="30" step="1" value="7">
+      </label>
+      <label>Размер листа <span id="branchScaleValue"></span>
+        <input type="range" id="branchScale" min="5" max="150" step="5" value="35">
+      </label>
+      <label>К кончику <span id="branchTaperValue"></span>
+        <input type="range" id="branchTaper" min="10" max="150" step="5" value="55">
+      </label>
+      <label>Угол к стеблю <span id="branchAngleValue"></span>
+        <input type="range" id="branchAngle" min="5" max="120" step="5" value="55">
+      </label>
+      <label>Поднять листья <span id="branchLiftValue"></span>
+        <input type="range" id="branchLift" min="-80" max="80" step="5" value="10">
+      </label>
+      <label>Голый стебель <span id="branchStartValue"></span>
+        <input type="range" id="branchStart" min="0" max="80" step="5" value="15">
+      </label>
+      <label>Прогиб ветки <span id="branchArchValue"></span>
+        <input type="range" id="branchArch" min="-180" max="180" step="5" value="0">
+      </label>
+      <label>Толщина стебля <span id="branchThicknessValue"></span>
+        <input type="range" id="branchThickness" min="0" max="10" step="0.5" value="2">
+      </label>
+      <label>Живость <span id="branchChaosValue"></span>
+        <input type="range" id="branchChaos" min="0" max="100" step="5" value="20">
+      </label>
+      <button id="branchTopBtn">Лист на кончике: вкл</button>
+      <button id="branchStraightBtn">Прямой стебель</button>
+      <button id="removeBranchBtn">Убрать ветку</button>
+    </div>
+  </div>
   <button id="formModelBtn">Модель и ретоп: скрыты</button>
   <button id="imageTextureBtn" hidden>Фото на модели: вкл</button>
   <button id="formGlbBtn">Экспорт листа GLB</button>
@@ -322,6 +361,7 @@
     <b>Симметрия.</b> Включи «Симметрия» и веди один бок от розовой оси до неё же: вторая половина строится сама. На готовом листе кнопка отражает одну сторону, повторное нажатие отпускает половины<br>
     <b>Разрезы.</b> Проведи пером через лист — добавится разрез. Розовые точки двигают жилку<br>
     <b>Изгиб.</b> Перо и мышь крутят камеру<br>
+    <b>Ветка.</b> Проведи пером стебель от основания к кончику, и листья лягут вдоль него. Если лист растёт не той стороной, включи «Жилка» в разрезах: её концы — черешок и кончик. Развёртка у всех листьев общая: раскрасил один, раскрашена вся ветка<br>
     iPad: стилус рисует, пальцы — камера. ПК: ЛКМ рисует, ПКМ/СКМ или Alt+ЛКМ — камера
   </div>
   </div>
@@ -2505,6 +2545,8 @@
     } else if (done.type === 'formCut') {
       const to = done.moved && formPointFromEvent(event, activeForm);
       if (to) addCutStroke(done.from, [to.x, to.y]);
+    } else if (done.type === 'formStem') {
+      if (done.moved) drawStem(done.path);
     } else if (done.type === 'knife') {
       const end = screenPoint(event);
       if (Math.hypot(end.x - done.start.x, end.y - done.start.y) > 8) {
@@ -2563,9 +2605,22 @@
   // сами снимки лежат здесь: id -> { src, element, aspect, map }. В отмену они не копируются.
   const formImages = new Map();
   let movingImage = false;
-  let formStep = 'contour'; // 'contour', 'cuts' или 'bend'
+  const FORM_STEPS = ['contour', 'cuts', 'bend', 'branch'];
+  let formStep = 'contour'; // 'contour', 'cuts', 'bend' или 'branch'
   const newCuts = () => ({ vein: false, axis: null, ribs: 0, slant: 20, sides: 0, strokes: [] });
   const newBend = () => ({ bend: 0, tip: 0, cup: 0, twist: 0 });
+  // Ветка из копий листа. stem — точки стебля на плоскости от основания к кончику,
+  // остальное — проценты и градусы. Сами копии не хранятся, их считает buildBranch()
+  const BRANCH_LAYOUTS = { pairs: 'парами', turns: 'по очереди', spiral: 'по спирали' };
+  const newBranch = form => ({
+    stem: straightStem(form), layout: 'pairs', top: true, count: 7, scale: 35, taper: 55, angle: 55,
+    lift: 10, start: 15, arch: 0, thickness: 2, chaos: 20
+  });
+  const straightStem = form => [[0, 0], [0, form.size]];
+  const BRANCH_LIMITS = {
+    count: [1, 30], scale: [5, 150], taper: [10, 150], angle: [5, 120], lift: [-80, 80],
+    start: [0, 80], arch: [-180, 180], thickness: [0, 10], chaos: [0, 100]
+  };
   // Ползунок -> где лежит значение и как его подписать
   const FORM_SLIDERS = {
     formDetail: [form => form, 'detail', ''],
@@ -2576,6 +2631,15 @@
     formTip: [form => form.bend, 'tip', '°'],
     formCup: [form => form.bend, 'cup', '°'],
     formTwist: [form => form.bend, 'twist', '°'],
+    branchCount: [form => form.branch, 'count', ''],
+    branchScale: [form => form.branch, 'scale', '%'],
+    branchTaper: [form => form.branch, 'taper', '%'],
+    branchAngle: [form => form.branch, 'angle', '°'],
+    branchLift: [form => form.branch, 'lift', '°'],
+    branchStart: [form => form.branch, 'start', '%'],
+    branchArch: [form => form.branch, 'arch', '°'],
+    branchThickness: [form => form.branch, 'thickness', '%'],
+    branchChaos: [form => form.branch, 'chaos', '%'],
     imageScale: [form => form.image, 'scale', '%'],
     imageRotate: [form => form.image, 'rotate', '°'],
     imageOpacity: [form => form.image, 'opacity', '%']
@@ -2610,6 +2674,10 @@
   formDots.material.onBeforeCompile = pointsMaterial.onBeforeCompile;
   formDots.material.depthTest = false;
   const leafMaterial = formSolid.material;
+  const STEM_COLOR = 0x6f6a34;
+  const stemMaterial = leafMaterial.clone();
+  stemMaterial.color.set(STEM_COLOR);
+  stemMaterial.emissive.set(0x1c1a0c);
   const formPicture = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({
     transparent: true, depthWrite: false, side: THREE.DoubleSide,
     polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2
@@ -2679,6 +2747,7 @@
       mirror: activeForm?.mirror && !activeForm.image ? [0, 0, 0, 1] : null,
       cuts: newCuts(),
       bend: newBend(),
+      branch: null,
       image: activeForm?.image ? { ...activeForm.image } : null, // с одного снимка можно снять несколько листьев
       nodes: []
     };
@@ -2700,6 +2769,9 @@
     // На изгибе видна вся ветка, пустая форма показывает картинку целиком
     let points = (threeQuarter ? layerStack(form) : [form])
       .flatMap(item => formNodes(item).map(node => toWorld(node.x, node.y)));
+    if (formStep === 'branch' && form.branch && formMeshes.get(form)?.tris.length) {
+      points = buildBranch(form, formMeshes.get(form)).positions.map(p => p.add(origin));
+    }
     if (points.length < 2 && formImages.has(form.image?.id)) {
       points = imageFrame(form.image).corners.map(p => toWorld(...p));
     }
@@ -3222,6 +3294,182 @@
     });
   }
 
+  // ----- Ветка -----
+  // Одинаковое «случайное» число от -1 до 1 для каждого листа: ветка не меняется от кадра к кадру
+  const wobble = (i, salt) => {
+    const value = Math.sin(i * 127.1 + salt * 311.7 + 17.3) * 43758.5453;
+    return (value - Math.floor(value)) * 2 - 1;
+  };
+
+  // Стебель: точки через равные доли длины. В каждой p — место, t — вдоль, side — вбок, n — вверх от ветки
+  function stemFrames(form) {
+    const { u, v, n } = formBasis(form);
+    const line = form.branch.stem.map(([x, y]) => new THREE.Vector3(x, y, 0));
+    const curve = new THREE.CatmullRomCurve3(line, false, 'centripetal');
+    const steps = 64;
+    const flat = curve.getSpacedPoints(steps);
+    const step = curve.getLength() / steps;
+    const arch = THREE.MathUtils.degToRad(form.branch.arch);
+    const position = new THREE.Vector3().addScaledVector(u, flat[0].x).addScaledVector(v, flat[0].y);
+    const along = k => { // направление на плоскости у точки k
+      const d = flat[Math.min(k + 1, steps)].clone().sub(flat[Math.max(k - 1, 0)]).normalize();
+      return new THREE.Vector3().addScaledVector(u, d.x).addScaledVector(v, d.y);
+    };
+    const frames = [];
+    for (let k = 0; k <= steps; k++) {
+      const plane = along(k);
+      const angle = arch * k / steps;
+      const t = plane.clone().multiplyScalar(Math.cos(angle)).addScaledVector(n, Math.sin(angle));
+      if (k) { // прогиб не меняет длину стебля
+        const middle = frames[k - 1].t.clone().add(t).normalize();
+        position.addScaledVector(middle, step);
+      }
+      frames.push({
+        p: position.clone(), t, side: plane.clone().cross(n),
+        n: n.clone().multiplyScalar(Math.cos(angle)).addScaledVector(plane, -Math.sin(angle))
+      });
+    }
+    return { frames, length: step * steps };
+  }
+
+  function frameAt(frames, s) {
+    const place = THREE.MathUtils.clamp(s, 0, 1) * (frames.length - 1);
+    const i = Math.min(Math.floor(place), frames.length - 2);
+    const [a, b] = [frames[i], frames[i + 1]];
+    const blend = key => a[key].clone().lerp(b[key], place - i);
+    return { p: blend('p'), t: blend('t').normalize(), side: blend('side').normalize(), n: blend('n').normalize() };
+  }
+
+  // Где и как стоит каждый лист: s — место на стебле, around — угол вокруг него, mirrored — левый лист
+  function branchLeaves({ layout, count, start, top }) {
+    const leaves = [];
+    const from = start / 100;
+    for (let i = 0; i < count; i++) {
+      const s = from + (1 - from) * i / count;
+      if (layout === 'pairs') leaves.push({ s, side: 1 }, { s, side: -1 });
+      else if (layout === 'turns') leaves.push({ s, side: i % 2 ? -1 : 1 });
+      else leaves.push({ s, side: 1, around: i * 137.508 * Math.PI / 180 });
+    }
+    if (top) leaves.push({ s: 1, side: 1, top: true });
+    return leaves;
+  }
+
+  // Вся ветка одной сеткой: сначала листья, с номера stemStart — треугольники стебля.
+  // Вершины считаются от начала плоскости, как в bendForm
+  function buildBranch(form, mesh) {
+    const { branch } = form;
+    const rad = THREE.MathUtils.degToRad;
+    const { frames, length } = stemFrames(form);
+    const { u, v, n } = formBasis(form);
+
+    // Лист в собственных осях: вдоль, вбок и вверх, длина равна 1
+    const axis = axisFrame(mesh.axis);
+    const flat = (x, y) => new THREE.Vector3().addScaledVector(u, x).addScaledVector(v, y);
+    const root = flat(mesh.axis[0], mesh.axis[1]);
+    const forward = flat(axis.dx, axis.dy), across = flat(axis.dy, -axis.dx);
+    const leaf = bendForm(form, mesh).map(p => {
+      p.sub(root).divideScalar(axis.length);
+      return [p.dot(forward), p.dot(across), p.dot(n)];
+    });
+    const leafUvs = formUvs(form, mesh);
+
+    const positions = [], uvs = [], tris = [];
+    const chaos = branch.chaos / 100;
+    const leaves = branchLeaves(branch);
+    leaves.forEach(({ s, side, around, top }, i) => {
+      const free = top ? 0 : chaos;
+      const jitter = free * 0.35 * (1 - branch.start / 100) / branch.count;
+      const at = frameAt(frames, s + jitter * wobble(i, 1));
+      const angle = top ? 0 : rad(branch.angle + 18 * free * wobble(i, 2));
+      // Соседние листья чуть наклонены, как черепица: перекрытые не лежат в одной плоскости и не мерцают
+      const roll = top ? 0 : rad(8 + 14 * free * wobble(i, 3));
+      const lift = top ? 0 : rad(branch.lift + 22 * free * wobble(i, 4));
+      const size = length * branch.scale / 100 * THREE.MathUtils.lerp(1, branch.taper / 100, s) *
+        (1 + 0.25 * free * wobble(i, 5));
+
+      let out = at.side.clone().multiplyScalar(side), up = at.n;
+      if (around !== undefined) { // по спирали лист смотрит лицом к кончику ветки
+        out = at.side.clone().multiplyScalar(Math.cos(around)).addScaledVector(at.n, Math.sin(around));
+        up = null;
+      }
+      let d = at.t.clone().multiplyScalar(Math.cos(angle)).addScaledVector(out, Math.sin(angle));
+      up = up ? up.clone() : at.t.clone().multiplyScalar(Math.sin(angle)).addScaledVector(out, -Math.cos(angle));
+      const w = d.clone().cross(up);
+      const d2 = d.clone().multiplyScalar(Math.cos(lift)).addScaledVector(up, Math.sin(lift));
+      up.multiplyScalar(Math.cos(lift)).addScaledVector(d, -Math.sin(lift));
+      d = d2;
+      // Левый лист — зеркальный, поэтому и ветка симметрична
+      const sign = side;
+      const across2 = w.clone().multiplyScalar(sign * Math.cos(roll)).addScaledVector(up, Math.sin(roll));
+      up.multiplyScalar(Math.cos(roll)).addScaledVector(w, -sign * Math.sin(roll));
+
+      const base = positions.length;
+      for (const [a, b, c] of leaf) {
+        positions.push(at.p.clone().addScaledVector(d, a * size).addScaledVector(across2, b * size).addScaledVector(up, c * size));
+      }
+      uvs.push(...leafUvs);
+      for (const [a, b, c] of mesh.tris) tris.push(sign < 0 ? [base + a, base + c, base + b] : [base + a, base + b, base + c]);
+    });
+
+    const stemStart = tris.length;
+    if (branch.thickness) addStem(frames, length * branch.thickness / 100 / 2, positions, uvs, tris);
+    return { positions, uvs, tris, stemStart, leaves: leaves.length };
+  }
+
+  // Стебель — трёхгранная трубка, к кончику тоньше вчетверо и закрыта. Колец столько, сколько требует изгиб
+  function addStem(frames, radius, positions, uvs, tris) {
+    let turning = 0;
+    for (let k = 1; k < frames.length; k++) turning += frames[k].t.angleTo(frames[k - 1].t);
+    const rings = THREE.MathUtils.clamp(Math.ceil(turning / 0.25), 2, 20);
+    const sides = 3;
+    const base = positions.length;
+    for (let i = 0; i <= rings; i++) {
+      const s = i / rings;
+      const { p, side, n } = frameAt(frames, s);
+      const r = radius * (1 - 0.75 * s);
+      for (let k = 0; k <= sides; k++) { // первая и последняя грань не делят вершины: там шов развёртки
+        const angle = Math.PI / 2 + k / sides * Math.PI * 2;
+        positions.push(p.clone().addScaledVector(side, Math.cos(angle) * r).addScaledVector(n, Math.sin(angle) * r));
+        uvs.push([k / sides, s]);
+      }
+    }
+    const row = sides + 1;
+    for (let i = 0; i < rings; i++) {
+      for (let k = 0; k < sides; k++) {
+        const a = base + i * row + k, b = a + 1, c = a + row, d = c + 1;
+        tris.push([a, c, b], [b, c, d]);
+      }
+    }
+    const end = base + rings * row;
+    tris.push([end, end + 2, end + 1]);
+  }
+
+  // Линия пера -> стебель: 12 точек через равные доли длины, дрожание руки сглажено
+  function drawStem(path) {
+    const form = activeForm;
+    let line = path.filter((p, i) => !i || Math.hypot(p[0] - path[i - 1][0], p[1] - path[i - 1][1]) > form.size * 1e-4);
+    const spaced = (points, count) => {
+      const reach = [0];
+      for (let i = 1; i < points.length; i++) {
+        reach.push(reach[i - 1] + Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]));
+      }
+      return Array.from({ length: count }, (_, k) => {
+        const target = reach.at(-1) * k / (count - 1);
+        const i = Math.max(1, reach.findIndex(value => value >= target));
+        return mix(points[i - 1], points[i], THREE.MathUtils.clamp((target - reach[i - 1]) / (reach[i] - reach[i - 1]), 0, 1));
+      });
+    };
+    if (line.length < 2) return;
+    line = spaced(line, 60);
+    for (let pass = 0; pass < 12; pass++) {
+      line = line.map((p, i) => i && i < line.length - 1 ? mix(mix(line[i - 1], line[i + 1], 0.5), p, 0.5) : p);
+    }
+    const stem = spaced(line, 12);
+    const length = stem.reduce((sum, p, i) => i ? sum + Math.hypot(p[0] - stem[i - 1][0], p[1] - stem[i - 1][1]) : 0, 0);
+    if (length < form.size * 0.05) return;
+    changeForm(item => { item.branch = { ...(item.branch || newBranch(item)), stem }; });
+  }
+
   // ----- Картинка листа -----
   function decodeImage(src) {
     return new Promise((resolve, reject) => {
@@ -3322,7 +3570,7 @@
   const hasPhoto = form => !!form.image?.texture && formImages.has(form.image.id);
 
   function drawPicture() {
-    const image = formStep !== 'bend' && activeForm?.image;
+    const image = formStep !== 'bend' && formStep !== 'branch' && activeForm?.image;
     formPicture.visible = !!image && image.opacity > 0 && formImages.has(image.id);
     // Под полупрозрачной заливкой снимок должен быть виден
     formFill.material.opacity = formPicture.visible ? 0.25 : 0.75;
@@ -3392,18 +3640,34 @@
     };
 
     const solid = [];
-    const bending = formStep === 'bend';
+    const branching = formStep === 'branch';
+    const bending = formStep === 'bend' || branching;
     for (const form of forms) {
       const mesh = rebuildForm(form);
       const active = form === activeForm;
       const toWorld = formToWorld(form);
+      if (branching && !active) continue; // на шаге «Ветка» видна только она сама
+      const leafLook = hasPhoto(form) ? photoMaterial(form.image.id) : leafMaterial;
+      if (branching && form.branch && mesh.tris.length) {
+        const { origin } = formBasis(form);
+        const { positions, uvs, tris, stemStart, leaves } = buildBranch(form, mesh);
+        mesh.branch = { leaves, triangles: tris.length }; // для строки сведений
+        const world = positions.map(p => p.add(origin));
+        const border = borderEdges(mesh.tris);
+        for (let base = 0; base < stemStart / mesh.tris.length * mesh.points.length; base += mesh.points.length) {
+          for (const k of border) put(lines, world[base + k], FORM_COLOR.cell);
+        }
+        solid.push({ positions: world, uvs, tris: tris.slice(0, stemStart), material: leafLook });
+        if (stemStart < tris.length) solid.push({ positions: world, uvs, tris: tris.slice(stemStart), material: stemMaterial });
+        continue;
+      }
       if (bending && mesh.tris.length) {
         const origin = layerOrigin(form);
         const world = bendForm(form, mesh).map(p => p.add(origin));
         solid.push({
           positions: world,
           tris: mesh.tris,
-          material: hasPhoto(form) ? photoMaterial(form.image.id) : leafMaterial,
+          material: leafLook,
           uvs: hasPhoto(form) ? mesh.points.map(imageFrame(form.image).uv) : mesh.points.map(() => [0, 0])
         });
         for (const [a, b] of mesh.edges) {
@@ -3490,6 +3754,19 @@
     requestRender();
   }
 
+  // Края плоского листа: пары номеров вершин у рёбер с одним треугольником
+  function borderEdges(tris) {
+    const used = new Map();
+    for (const tri of tris) {
+      tri.forEach((a, i) => {
+        const b = tri[(i + 1) % 3];
+        const key = a < b ? `${a}_${b}` : `${b}_${a}`;
+        used.set(key, used.has(key) ? null : [a, b]);
+      });
+    }
+    return [...used.values()].filter(Boolean).flat();
+  }
+
   // Сглаженные нормали считаются для каждой формы отдельно
   function setSolid(items) {
     formSolid.geometry.dispose();
@@ -3527,8 +3804,12 @@
         : n < 3 ? `Точек: ${n}. Нужно хотя бы 3`
         : activeForm.mirror ? `Точек: ${n}. Дойди до розовой оси или коснись голубой точки` : `Точек: ${n}. Замкни контур: коснись голубой точки`;
     }
-    if (mesh?.crossings.length && formStep !== 'bend') return 'Контур пересекает сам себя: разведи линии у красных точек';
+    if (mesh?.crossings.length && formStep !== 'bend' && formStep !== 'branch') return 'Контур пересекает сам себя: разведи линии у красных точек';
     if (mesh?.cutsFailed) return 'Эти разрезы не легли на контур: сдвинь жилку или измени число рёбер';
+    if (formStep === 'branch') {
+      if (!activeForm.branch) return 'Проведи пером стебель от основания или нажми «Собрать ветку»';
+      return `Листьев: ${mesh?.branch?.leaves || 0} | Треугольников: ${mesh?.branch?.triangles || 0}`;
+    }
     if (formStep !== 'contour') {
       return `Ячеек: ${mesh?.cells.length || 0} | Вершин: ${mesh?.points.length || 0} | Треугольников: ${mesh?.tris.length || 0}`;
     }
@@ -3551,7 +3832,7 @@
     $('layerUpBtn').disabled = stack.at(-1) === activeForm;
     show('deleteFormBtn', !!activeForm?.nodes.length);
     $('formPlaneBtn').textContent = `Плоскость: ${FORM_PLANES[activeForm?.plane || 'front'].label}`;
-    for (const step of ['contour', 'cuts', 'bend']) {
+    for (const step of FORM_STEPS) {
       const on = formStep === step;
       show(`${step}Step`, on);
       $(`step_${step}`).classList.toggle('active', on);
@@ -3559,6 +3840,14 @@
       $(`step_${step}`).disabled = step !== 'contour' && !activeForm?.closed;
     }
     const { mirror, cuts, image } = activeForm || {};
+    const branch = activeForm?.branch;
+    show('branchBtn', !branch);
+    show('branchTools', !!branch);
+    $('branchLayoutBtn').textContent = `Листья: ${BRANCH_LAYOUTS[branch?.layout || 'pairs']}`;
+    setToggle('branchTopBtn', !!branch?.top, `Лист на кончике: ${branch?.top ? 'вкл' : 'выкл'}`);
+    const what = forms.filter(form => form.closed).length > 1 ? 'всех форм' : branch ? 'ветки' : 'листа';
+    $('formGlbBtn').textContent = `Экспорт ${what} GLB`;
+    $('formObjBtn').textContent = `Экспорт ${what} OBJ`;
     show('imageTools', !!image);
     show('imageTextureBtn', !!image);
     $('imageBtn').textContent = image ? 'Другая картинка' : 'Картинка под контур';
@@ -3691,6 +3980,15 @@
       return { type: 'formCut', from: [place.x, place.y], start: { x, y } };
     }
 
+    if (formStep === 'branch') {
+      const place = formPointFromEvent(event, form);
+      if (!place) {
+        $('info').textContent = 'Плоскость видна с ребра. Нажми «Смотреть прямо»';
+        return { type: 'none' };
+      }
+      return { type: 'formStem', path: [[place.x, place.y]], screen: [{ x, y }] };
+    }
+
     const hit = findFormHandle(x, y, radius, project, toWorld);
     if (hit) {
       if (hit.side) return { type: 'formHandle', node: hit.node, side: hit.side };
@@ -3754,6 +4052,12 @@
     }
     const position = formPointFromEvent(event, activeForm);
     if (!position) return;
+    if (type === 'formStem') {
+      gesture.path.push([position.x, position.y]);
+      gesture.screen.push(screenPoint(event));
+      showScreenLine(gesture.screen);
+      return;
+    }
     if (type === 'formImage') {
       activeForm.image.x = position.x + gesture.dx;
       activeForm.image.y = position.y + gesture.dy;
@@ -3867,7 +4171,7 @@
     formStep = step;
     selectedNode = null;
     if (step === 'bend') facePlane(true);
-    else if (was === 'bend') facePlane();
+    else if (was === 'bend' || was === 'branch' || step === 'branch') facePlane();
     formsChanged();
   }
 
@@ -3942,6 +4246,7 @@
     mirror: form.mirror && [...form.mirror],
     cuts: structuredClone(form.cuts),
     bend: { ...form.bend },
+    branch: structuredClone(form.branch),
     image: form.image && { ...form.image },
     nodes: form.nodes.map(node => ({ ...node, in: [...node.in], out: [...node.out] }))
   }));
@@ -3993,6 +4298,18 @@
       cup: number(bend?.cup, -90, 90, 0),
       twist: number(bend?.twist, -180, 180, 0)
     });
+    const readBranch = (branch, form) => {
+      if (!branch || !Array.isArray(branch.stem) || branch.stem.length < 2 || branch.stem.length > 100 || !branch.stem.every(pair)) return null;
+      const result = newBranch(form);
+      for (const [key, [min, max]] of Object.entries(BRANCH_LIMITS)) result[key] = number(branch[key], min, max, result[key]);
+      result.count = Math.round(result.count);
+      if (Object.hasOwn(BRANCH_LAYOUTS, branch.layout)) result.layout = branch.layout;
+      result.top = branch.top !== false;
+      // Стебель без длины ломает направления листьев
+      const stem = branch.stem.filter((p, i, all) => !i || Math.hypot(p[0] - all[i - 1][0], p[1] - all[i - 1][1]) > form.size * 1e-6);
+      if (stem.length > 1) result.stem = stem.map(p => [...p]);
+      return result;
+    };
     const readImage = (image, size) => image && formImages.has(image.id) ? {
       id: image.id,
       x: number(image.x, -1e9, 1e9, 0),
@@ -4003,11 +4320,12 @@
       opacity: number(image.opacity, 0, 100, 80),
       texture: image.texture !== false
     } : null;
-    return data.map(({ plane, origin, size, detail, closed, mirror, cuts, bend, image, nodes }) => ({
+    return data.map(({ plane, origin, size, detail, closed, mirror, cuts, bend, branch, image, nodes }) => ({
       plane, size,
       mirror: readMirror(mirror),
       cuts: readCuts(cuts),
       bend: readBend(bend),
+      branch: readBranch(branch, { size }),
       image: readImage(image, size),
       origin: [...origin],
       detail: THREE.MathUtils.clamp(Math.round(detail) || 3, 1, 5),
@@ -4017,6 +4335,18 @@
   }
 
   // ----- Экспорт -----
+  // С фото развёртка совпадает со снимком, поэтому лист сразу раскрашен.
+  // Без фото это сама плоская форма, без искажений, с полем 2% под запекание цвета
+  function formUvs(form, mesh) {
+    if (hasPhoto(form)) return mesh.points.map(imageFrame(form.image).uv);
+    const xs = mesh.points.map(p => p[0]);
+    const ys = mesh.points.map(p => p[1]);
+    const minX = Math.min(...xs), minY = Math.min(...ys);
+    const width = Math.max(...xs) - minX, height = Math.max(...ys) - minY;
+    const scale = 0.96 / Math.max(width, height);
+    return mesh.points.map(([x, y]) => [0.5 + (x - minX - width / 2) * scale, 0.5 + (y - minY - height / 2) * scale]);
+  }
+
   // UV берутся с плоской формы: разрезы и изгиб их не меняют, раскраска остаётся на месте
   function formsForExport() {
     const closed = forms.filter(form => form.closed);
@@ -4035,12 +4365,16 @@
     }
     return result.map(({ form, mesh, name }) => {
       const origin = layerOrigin(form);
-      const xs = mesh.points.map(p => p[0]);
-      const ys = mesh.points.map(p => p[1]);
-      const minX = Math.min(...xs), minY = Math.min(...ys);
-      const width = Math.max(...xs) - minX, height = Math.max(...ys) - minY;
-      // Развёртка — сама плоская форма, без искажений, с полем 2% под запекание цвета
-      const scale = 0.96 / Math.max(width, height);
+      const photo = hasPhoto(form) ? form.image.id : null;
+      if (form.branch) { // ветка — один объект с двумя материалами, опорная точка у основания стебля
+        const { positions, uvs, tris, stemStart } = buildBranch(form, mesh);
+        const base = stemFrames(form).frames[0].p;
+        for (const p of positions) p.sub(base);
+        const geometry = new THREE.BufferGeometry().setFromPoints(positions);
+        geometry.setIndex(tris.flat());
+        geometry.computeVertexNormals();
+        return { name: name.replace('Leaf', 'Branch'), origin: origin.add(base), positions, geometry, tris, stemStart, photo, uvs };
+      }
       const positions = bendForm(form, mesh);
       if (form.cuts.vein) { // лист с жилкой вращается вокруг её начала
         const [x, y] = mesh.axis;
@@ -4052,12 +4386,8 @@
       geometry.setIndex(mesh.tris.flat());
       geometry.computeVertexNormals();
       return {
-        name, origin, positions, geometry, tris: mesh.tris,
-        photo: hasPhoto(form) ? form.image.id : null,
-        // С фото развёртка совпадает со снимком, поэтому лист сразу раскрашен
-        uvs: hasPhoto(form) ? mesh.points.map(imageFrame(form.image).uv) : mesh.points.map(([x, y]) => [
-          0.5 + (x - minX - width / 2) * scale, 0.5 + (y - minY - height / 2) * scale
-        ])
+        name, origin, positions, geometry, tris: mesh.tris, stemStart: mesh.tris.length, photo,
+        uvs: formUvs(form, mesh)
       };
     });
   }
@@ -4090,7 +4420,7 @@
     if (!items) return;
     const root = new THREE.Scene();
     const maps = new Map(); // один снимок на несколько листьев пишется в файл один раз
-    for (const { name, origin, geometry, uvs, photo } of items) {
+    for (const { name, origin, geometry, uvs, photo, tris, stemStart } of items) {
       geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs.flatMap(([s, t]) => [s, 1 - t]), 2));
       const material = new THREE.MeshStandardMaterial({ color: 0x5aa84f, roughness: 0.8, side: THREE.DoubleSide });
       material.name = name;
@@ -4107,7 +4437,13 @@
         material.color.set(0xffffff);
         material.map = maps.get(photo);
       }
-      const mesh = new THREE.Mesh(geometry, material);
+      let look = material;
+      if (stemStart < tris.length) {
+        geometry.addGroup(0, stemStart * 3, 0);
+        geometry.addGroup(stemStart * 3, (tris.length - stemStart) * 3, 1);
+        look = [material, new THREE.MeshStandardMaterial({ name: `${name}_stem`, color: STEM_COLOR, roughness: 0.9 })];
+      }
+      const mesh = new THREE.Mesh(geometry, look);
       mesh.name = name;
       mesh.position.copy(origin);
       root.add(mesh);
@@ -5624,7 +5960,7 @@
       const topology = getProjectData();
       const root = new THREE.Group();
       root.name = 'RETOP_PROJECT';
-      root.userData.retopProject = { format: 'retop-session', version: 5, topology };
+      root.userData.retopProject = { format: 'retop-session', version: 6, topology };
 
       const high = new THREE.Group();
       high.name = 'HIGH_POLY';
@@ -5730,7 +6066,7 @@
   onClick('formModelBtn', () => { showModelInForms = !showModelInForms; syncAppMode(); });
   onClick('formGlbBtn', exportFormsGLB);
   onClick('formObjBtn', exportFormsOBJ);
-  for (const step of ['contour', 'cuts', 'bend']) onClick(`step_${step}`, () => setFormStep(step));
+  for (const step of FORM_STEPS) onClick(`step_${step}`, () => setFormStep(step));
   onClick('mirrorBtn', toggleMirror);
   onClick('imageBtn', () => $('imageInput').click());
   $('imageInput').addEventListener('change', openFormImage);
@@ -5749,6 +6085,15 @@
   }));
   onClick('veinBtn', () => changeForm(({ cuts }) => { cuts.vein = !cuts.vein; }));
   onClick('clearCutsBtn', () => changeForm(({ cuts }) => { cuts.strokes = []; }));
+  onClick('branchBtn', () => { changeForm(form => { form.branch = newBranch(form); }); facePlane(); });
+  onClick('branchFaceBtn', () => facePlane());
+  onClick('branchLayoutBtn', () => changeForm(({ branch }) => {
+    const names = Object.keys(BRANCH_LAYOUTS);
+    branch.layout = names[(names.indexOf(branch.layout) + 1) % names.length];
+  }));
+  onClick('branchTopBtn', () => changeForm(({ branch }) => { branch.top = !branch.top; }));
+  onClick('branchStraightBtn', () => { changeForm(form => { form.branch.stem = straightStem(form); }); facePlane(); });
+  onClick('removeBranchBtn', () => { changeForm(form => { form.branch = null; }); facePlane(); });
   onClick('flattenBtn', () => changeForm(form => { form.bend = newBend(); }));
 
   let sliderMoving = false; // одно движение ползунка — один шаг отмены
